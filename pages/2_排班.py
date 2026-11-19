@@ -186,10 +186,6 @@ with st.sidebar:
             worksheet.set_column('B:B', 14) 
             worksheet.set_column('C:D', 10) 
             
-            # 🔥 修復底色位移 Bug：加入作息偏好後，1號已從index 4移到index 5
-            # 因此要 3 + d (因為前四欄 0~3 是姓名,屬性,上月,天數) 加上新架構是 4 + d 嗎？
-            # 這裡的預班表，我們隱藏了作息偏好，所以一樣只有4個固定欄位。所以 3+d 就是對的。
-            # 但我們檢查了，如果是 4個固定欄，index 4 就是 d=1。
             for d in range(1, num_days + 1):
                 wd = calendar.weekday(year, month, d)
                 col_idx = 3 + d 
@@ -363,7 +359,6 @@ with st.sidebar:
     
     st.markdown("**🏖️ 休假與公平性**")
     col1, col2 = st.columns(2)
-    # 動態將 auto_min_off 帶入預設值中
     min_off_days = col1.number_input("📉 最少休假天數", 0, 31, auto_min_off)
     max_off_days = col2.number_input("📈 最多休假天數", 0, 31, auto_min_off + 2)
     allowed_off_gap = st.slider("⚖️ 允許休假天數最大落差", 0, 10, 4)
@@ -437,6 +432,7 @@ with tab_run:
             shift_consistency_weight = 500  
             anti_frag_weight = 200          
             senior_per_shift_weight = 50000 
+            min_bonus_days = 15  # 修復 NameError：補回包班最低天數常數
 
             model = cp_model.CpModel()
             work = {}
