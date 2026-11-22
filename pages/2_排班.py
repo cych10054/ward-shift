@@ -17,7 +17,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.title("🏥 智慧護理排班系統 (6.7 旗艦版 + 休假自動精算)")
+st.title("🏥 智慧護理排班系統 (6.8 旗艦版 + 動態阿長 L 班聯動)")
 
 # --- 2. 預設名單 ---
 DEFAULT_HEME = ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁', '血腫-呂O岑', '血腫-洪O蔚']
@@ -348,7 +348,7 @@ with st.sidebar:
     st.write("---")
     st.write("⚖️ **核心排班規則設定**")
     
-    # 🔥 全新加入：自動計算應休天數模組 🔥
+    # 🔥 自動計算應休天數模組 🔥
     st.markdown("**🎈 行事曆與應休天數自動計算**")
     holiday_dates = st.multiselect("請勾選本月「國定假日」(系統會自動幫您加總至基本應休)", list(range(1, num_days+1)))
     
@@ -368,7 +368,7 @@ with st.sidebar:
     allow_iso_work = st.checkbox("🌟 允許單日上班 (增加排班彈性)", value=True)
 
     st.markdown("**🛡️ 隱藏防護網已啟動 (免設定)**")
-    st.info("✓ 班班有資深 (每班N2+至少1名)\n\n✓ 三班不亂跳 (不接索命班)\n\n✓ 避免單日休假 (護肝機制)\n\n✓ 包班15天鐵血保障\n\n✓ 套用個人專屬連休/連上限制")
+    st.info("✓ 阿長 Off/M 時強制必排 L\n\n✓ 班班有資深 (每班N2+至少1名)\n\n✓ 三班不亂跳 (不接索命班)\n\n✓ 避免單日休假 (護肝機制)\n\n✓ 包班15天鐵血保障")
     
     st.write("---")
     st.write("🐣 **新人防撞班與訓練設定**")
@@ -427,12 +427,12 @@ with tab_pall:
 
 with tab_run:
     if st.button("🚀 啟動排班", type="primary", use_container_width=True):
-        with st.spinner("神經網路運算中... (啟動隱藏防護網與極簡演算)"):
+        with st.spinner("神經網路運算中... (啟動動態 L 班聯動與極簡演算)"):
             
             shift_consistency_weight = 500  
             anti_frag_weight = 200          
             senior_per_shift_weight = 50000 
-            min_bonus_days = 15  # 修復 NameError：補回包班最低天數常數
+            min_bonus_days = 15
 
             model = cp_model.CpModel()
             work = {}
@@ -449,7 +449,6 @@ with tab_run:
                 user_shifts = st.session_state.daily_shifts.get(n, {})
                 f_type = st.session_state.fixed.get(n, "")
                 
-                # --- 個人化作息參數解析 ---
                 p_set = staff_settings.get(n, {})
                 p_hard_max = p_set.get('max_w', 5)
                 p_max_off = p_set.get('max_o', 4)
@@ -723,20 +722,31 @@ with tab_run:
                 if base_p_48 > 0: add_exact_demand(pall_staff, d, [5], p_48)
                 if base_p_128 > 0: add_exact_demand(pall_staff, d, [4], p_128)
 
-                if is_weekday:
+                # 🔥 動態阿長 L 班聯動規則 (週一至週五且非國定假日) 🔥
+                hn_s = st.session_state.daily_shifts.get(hn_name, {}).get(d, '')
+                if is_weekday and not is_holiday:
                     for n in active_staff:
                         if n not in valid_leaders and st.session_state.daily_shifts.get(n, {}).get(d) != 'L':
                             model.Add(work[(n, d, 10)] == 0)
                     manual_L = sum(1 for n in active_staff if st.session_state.daily_shifts.get(n, {}).get(d) == 'L')
-                    model.Add(sum(work[(n, d, 10)] for n in active_staff) <= max(1, manual_L))
-                    sf_l = model.NewIntVar(0, 1, f'sf_l_{d}')
-                    model.Add(sum(work[(n, d, 10)] for n in valid_leaders) + sf_l >= 1)
-                    leader_shortfalls.append((d, sf_l))
+                    
+                    if hn_s in ['Off', 'M']:
+                        # 阿長明確休假或行政 -> 強制鐵律必排 1 名同仁上 L
+                        model.Add(sum(work[(n, d, 10)] for n in active_staff) <= max(1, manual_L))
+                        model.Add(sum(work[(n, d, 10)] for n in valid_leaders) >= 1)
+                    elif hn_s == 'L':
+                        # 阿長親自排 L -> 同仁除非手動指定 L，否則不重複排 L
+                        model.Add(sum(work[(n, d, 10)] for n in active_staff) == manual_L)
+                    else:
+                        # 阿長留白或排 D -> 盡量排同仁 L，若全休 10 天卡住則容許缺 L 並標示出來
+                        model.Add(sum(work[(n, d, 10)] for n in active_staff) <= max(1, manual_L))
+                        sf_l = model.NewIntVar(0, 1, f'sf_l_{d}')
+                        model.Add(sum(work[(n, d, 10)] for n in valid_leaders) + sf_l >= 1)
+                        leader_shortfalls.append((d, sf_l))
                 else:
                     for n in active_staff:
                         if st.session_state.daily_shifts.get(n, {}).get(d) != 'L': model.Add(work[(n, d, 10)] == 0)
 
-                hn_s = st.session_state.daily_shifts.get(hn_name, {}).get(d, 'Off')
                 hn_d = 1 if hn_s in ['D', 'L', '8-12', 'M', '公'] else 0
                 hn_e = 1 if hn_s in ['E', '12-8', '4-8', '1-8'] else 0
                 hn_n = 1 if hn_s in ['N'] else 0
@@ -805,18 +815,19 @@ with tab_run:
                 unrescued_l, rescued_l = [], []
                 missing_l_days = [d for d, sf in leader_shortfalls if solver.Value(sf) > 0]
                 for d_day in missing_l_days:
-                    hn_shift = st.session_state.daily_shifts.get(hn_name, {}).get(d_day, 'Off')
-                    if hn_shift in ['D', 'L']: rescued_l.append(str(d_day))
+                    hn_shift = st.session_state.daily_shifts.get(hn_name, {}).get(d_day, '')
+                    if hn_shift == 'D': rescued_l.append(str(d_day))
                     else: unrescued_l.append(str(d_day))
                 
-                if unrescued_l: st.error(f"🚨 **警告！缺 L 日期：**{', '.join(unrescued_l)} 號")
+                if unrescued_l: st.warning(f"⚠️ **待補 L 班日期 (阿長未排班日)：** {', '.join(unrescued_l)} 號（可請阿長補位或手動微調）")
+                if rescued_l: st.info(f"💡 **提示**：{', '.join(rescued_l)} 號阿長排 D 班，可直接支援 L 班！")
                 if missing_snr_d: st.warning(f"⚠️ **白班缺乏資深人員(N2+)：** {', '.join(missing_snr_d)} 號")
                 if missing_snr_e: st.warning(f"⚠️ **小夜缺乏資深人員(N2+)：** {', '.join(missing_snr_e)} 號")
                 if missing_snr_n: st.warning(f"⚠️ **大夜缺乏資深人員(N2+)：** {', '.join(missing_snr_n)} 號")
                 
                 if shortfall_amount > 0: st.error(f"🚨 嚴重警告！已達系統極限，仍有 {shortfall_amount} 個班次缺人。紅色標題日期為缺班日！")
                 elif surplus_amount > 0: st.info(f"💡 班表出爐！本月有 {surplus_amount} 個班次多出人力。")
-                elif not unrescued_l and not missing_snr_d and not missing_snr_e and not missing_snr_n: st.success(f"✅ 完美報表產出！安全防護網已全數通過。請滑動下方表格預覽，或下載 Excel！")
+                elif not unrescued_l and not rescued_l and not missing_snr_d and not missing_snr_e and not missing_snr_n: st.success(f"✅ 完美報表產出！安全防護網已全數通過。請滑動下方表格預覽，或下載 Excel！")
                 
                 excel_data, ui_display_rows, ui_columns = [], [], ['組別', '姓名', '屬性']
                 for d in range(1, num_days+1):
