@@ -570,7 +570,7 @@ def solve(inp: RosterInput):
         dtype = day_type(inp.year, inp.month, d, inp.holidays)
         is_weekday = calendar.weekday(inp.year, inp.month, d) < 5 and d not in inp.holidays
         for group, members in groups.items():
-            demand = inp.demand.get((group, dtype), {})
+            demand = getattr(inp, 'demand_by_day', {}).get(d, {}).get(group) or inp.demand.get((group, dtype), {})
             for sh, need in demand.items():
                 if sh not in IDX:
                     continue
@@ -659,8 +659,7 @@ def solve(inp: RosterInput):
         eligible = [n for n in members if can_48(by_name[n]['attr'])]
         if not eligible:
             continue
-        total_48 = sum(inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})
-                       .get('4-8', 0) for d in range(1, nd + 1))
+        total_48 = sum((getattr(inp, 'demand_by_day', {}).get(d, {}).get(group) or inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})).get('4-8', 0) for d in range(1, nd + 1))
         target = round(total_48 / len(eligible))
         for n in eligible:
             cnt = sum(x[n, d, '4-8'] for d in range(1, nd + 1))
@@ -736,7 +735,7 @@ def validate(inp: RosterInput, roster):
         dtype = day_type(inp.year, inp.month, d, inp.holidays)
         for group in ('血腫', '安寧'):
             members = [s['name'] for s in inp.active if s['group'] == group]
-            demand = inp.demand.get((group, dtype), {})
+            demand = getattr(inp, 'demand_by_day', {}).get(d, {}).get(group) or inp.demand.get((group, dtype), {})
             counts = Counter(roster[n][d - 1] for n in members)
             for sh, need in demand.items():
                 if sh == '4-8' and any(
@@ -821,3 +820,515 @@ def export_workbook(inp: RosterInput, result) -> bytes:
             '阿長微調後可上傳回系統選「只檢查」驗證硬規則。',
         ]}).to_excel(xl, sheet_name='說明', index=False)
     return out.getvalue()
+
+
+# ================= 舊介面（保留） =================
+import streamlit as st
+import pandas as pd
+import calendar
+from ortools.sat.python import cp_model
+import io, json, os
+from datetime import datetime
+
+st.set_page_config(page_title="護理排班系統 v6.9", layout="wide")
+
+# --- 1. CSS 設計 ---
+st.markdown("""
+    <style>
+    [data-testid="stSidebar"] { left: unset; right: 0; border-left: 1px solid #f0f2f6; }
+    [data-testid="stSidebarCollapsedControl"] { left: unset; right: 10px; }
+    .stButton button { font-weight: bold; border-radius: 8px; cursor: default; }
+    .magic-btn button { background-color: #ff4b4b; color: white; border: 2px solid #ff4b4b; }
+    </style>
+""", unsafe_allow_html=True)
+
+st.title("🏥 智慧護理排班系統 (6.9 公平版 + 動態阿長 L 班聯動)")
+
+# --- 2. 預設名單 ---
+DEFAULT_HEME = ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁', '血腫-呂O岑', '血腫-洪O蔚']
+DEFAULT_PALL = ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉', '安寧-沈O叡', '安寧-許O禎', '安寧-吳O萍', '安寧-劉O君', '安寧-鐘O淇', '安寧-洪O安', '安寧-陳O柔', '安寧-黃O柔', '安寧-李O軒']
+DEFAULT_HN = '護理長-林O穎'
+
+def load_staff_data():
+    data = {
+        "heme": DEFAULT_HEME, "pall": DEFAULT_PALL, "hn": DEFAULT_HN,
+        "heme_leaders": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳'], 
+        "pall_leaders": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉'],
+        "heme_n2": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁'], 
+        "pall_n2": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉', '安寧-沈O叡', '安寧-許O禎', '安寧-吳O萍', '安寧-劉O君'],
+        "staff_settings": {} 
+    }
+    if os.path.exists('staff_v5.json'):
+        try:
+            with open('staff_v5.json', 'r', encoding='utf-8') as f:
+                saved = json.load(f)
+                if 'heme' in saved: data['heme'] = [x.strip() for x in saved['heme'] if x.strip()]
+                if 'pall' in saved: data['pall'] = [x.strip() for x in saved['pall'] if x.strip()]
+                if 'hn' in saved: data['hn'] = saved['hn'].strip()
+                if 'heme_leaders' in saved: data['heme_leaders'] = saved['heme_leaders']
+                if 'pall_leaders' in saved: data['pall_leaders'] = saved['pall_leaders']
+                if 'heme_n2' in saved: data['heme_n2'] = saved['heme_n2']
+                if 'pall_n2' in saved: data['pall_n2'] = saved['pall_n2']
+                if 'staff_settings' in saved: data['staff_settings'] = saved['staff_settings']
+        except: pass
+    return data
+
+def save_staff_data(data):
+    try:
+        with open('staff_v5.json', 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+    except: pass
+
+staff_data = load_staff_data()
+heme_staff = staff_data.get('heme', DEFAULT_HEME)
+pall_staff = staff_data.get('pall', DEFAULT_PALL)
+hn_name = staff_data.get('hn', DEFAULT_HN)
+
+heme_leaders = staff_data.get('heme_leaders', [])
+pall_leaders = staff_data.get('pall_leaders', [])
+heme_n2 = staff_data.get('heme_n2', [])
+pall_n2 = staff_data.get('pall_n2', [])
+staff_settings = staff_data.get('staff_settings', {})
+
+active_staff = heme_staff + pall_staff 
+all_staff = active_staff + [hn_name]
+
+SHIFTS = ['Off', 'D', 'E', 'N', '12-8', '4-8', '8-12', '1-8', 'M', '公', 'L', '支-D', '支-E', '支-N']
+def fmt_num(n): return int(n) if n == int(n) else n
+
+# --- 3. 狀態初始化 ---
+if 'daily_shifts' not in st.session_state: st.session_state.daily_shifts = {n: {} for n in all_staff}
+if 'fixed' not in st.session_state: st.session_state.fixed = {n: "無 (三班混合)" for n in all_staff}
+if 'prev_status' not in st.session_state: st.session_state.prev_status = {n: {'shift': 'Off'} for n in all_staff}
+if 'prev_streak' not in st.session_state: st.session_state.prev_streak = {n: 0 for n in all_staff}
+
+# --- 4. 側邊欄 ---
+with st.sidebar:
+    st.header("⚙️ 排班系統控制台")
+    now = datetime.now()
+    next_month = now.month + 1 if now.month < 12 else 1
+    next_month_year = now.year if now.month < 12 else now.year + 1
+    
+    year = st.number_input("年份", 2025, 2035, next_month_year)
+    month = st.number_input("月份", 1, 12, next_month) 
+    _, num_days = calendar.monthrange(year, month)
+    
+    with st.expander("👥 每日人力需求調整", expanded=True):
+        tab_h, tab_p = st.tabs(["🩸 血腫組", "🕊️ 安寧組"])
+        with tab_h:
+            st.write("【平日 (週一 ~ 週五)】")
+            c1, c2, c3, c4 = st.columns(4)
+            h_wd_d = c1.number_input("D", 0, 10, 2, key="h_wd_d")
+            h_wd_e = c2.number_input("E", 0, 10, 1, key="h_wd_e")
+            h_wd_n = c3.number_input("N", 0, 10, 1, key="h_wd_n")
+            h_wd_48 = c4.number_input("4-8", 0, 10, 1, key="h_wd_48")
+            st.write("【週六】")
+            c1, c2, c3, c4 = st.columns(4)
+            h_sa_d = c1.number_input("D", 0, 10, 1, key="h_sa_d")
+            h_sa_e = c2.number_input("E", 0, 10, 1, key="h_sa_e")
+            h_sa_n = c3.number_input("N", 0, 10, 1, key="h_sa_n")
+            h_sa_812 = c4.number_input("8-12", 0, 10, 1, key="h_sa_812")
+            st.write("【週日 / 國定假日】")
+            c1, c2, c3 = st.columns(3)
+            h_su_d = c1.number_input("D ", 0, 10, 1, key="h_su_d")
+            h_su_e = c2.number_input("E ", 0, 10, 1, key="h_su_e")
+            h_su_n = c3.number_input("N ", 0, 10, 1, key="h_su_n")
+
+        with tab_p:
+            p_split_enable = st.checkbox("🔄 啟用【平日 (一~四)】分段人力切換")
+            if p_split_enable:
+                p_split_day = st.number_input("設定切換日期 (此日開始套用新設定)", 2, 31, 10)
+                st.markdown(f"**📌 1 號 ~ {p_split_day-1} 號 (平日 一~四)**")
+                c1, c2, c3, c4, c5 = st.columns(5)
+                p_mth_d_1 = c1.number_input("D", 0, 10, 3, key="p_d1")
+                p_mth_e_1 = c2.number_input("E", 0, 10, 2, key="p_e1")
+                p_mth_n_1 = c3.number_input("N", 0, 10, 2, key="p_n1")
+                p_mth_48_1 = c4.number_input("4-8", 0, 10, 0, key="p_48_1")
+                p_mth_128_1 = c5.number_input("12-8", 0, 10, 1, key="p_128_1")
+                st.markdown(f"**📌 {p_split_day} 號 ~ 月底 (平日 一~四)**")
+                c1, c2, c3, c4, c5 = st.columns(5)
+                p_mth_d_2 = c1.number_input("D", 0, 10, 4, key="p_d2")
+                p_mth_e_2 = c2.number_input("E", 0, 10, 2, key="p_e2")
+                p_mth_n_2 = c3.number_input("N", 0, 10, 2, key="p_n2")
+                p_mth_48_2 = c4.number_input("4-8", 0, 10, 1, key="p_48_2")
+                p_mth_128_2 = c5.number_input("12-8", 0, 10, 0, key="p_128_2")
+            else:
+                st.write("【平日 (週一 ~ 週四)】")
+                c1, c2, c3 = st.columns(3)
+                p_mth_d = c1.number_input("D", 0, 10, 4, key="p_mth_d")
+                p_mth_e = c2.number_input("E", 0, 10, 2, key="p_mth_e")
+                p_mth_n = c3.number_input("N", 0, 10, 2, key="p_mth_n")
+                c4, c5 = st.columns(2)
+                p_mth_48 = c4.number_input("4-8", 0, 10, 1, key="p_mth_48")
+                p_mth_128 = c5.number_input("12-8", 0, 10, 0, key="p_mth_128")
+                
+            st.write("【週五】 (獨立設定，不受分段影響)")
+            c1, c2, c3, c4, c5 = st.columns(5)
+            p_f_d = c1.number_input("D", 0, 10, 4, key="p_f_d")
+            p_f_e = c2.number_input("E", 0, 10, 2, key="p_f_e")
+            p_f_n = c3.number_input("N", 0, 10, 2, key="p_f_n")
+            p_f_48 = c4.number_input("4-8", 0, 10, 1, key="p_f_48")
+            p_f_128 = c5.number_input("12-8", 0, 10, 0, key="p_f_128")
+            
+            st.write("【週末 / 國定假日】")
+            c1, c2, c3 = st.columns(3)
+            p_we_d = c1.number_input("D ", 0, 10, 3, key="p_we_d")
+            p_we_e = c2.number_input("E ", 0, 10, 2, key="p_we_e")
+            p_we_n = c3.number_input("N ", 0, 10, 2, key="p_we_n")
+    
+    with st.expander("📁 Excel 智慧匯入/匯出", expanded=False):
+        st.write("**第一步：下載公版 (含目前設定)**")
+        template_data = []
+        date_row = {"姓名": "日期", "屬性": "", "上月最後班": "", "月底連上天數": ""}
+        for d in range(1, num_days + 1): date_row[str(d)] = f"{month}/{d}"
+        template_data.append(date_row)
+        
+        week_row = {"姓名": "星期", "屬性": "", "上月最後班": "", "月底連上天數": ""}
+        weekdays_map = {0: '一', 1: '二', 2: '三', 3: '四', 4: '五', 5: '六', 6: '日'}
+        for d in range(1, num_days + 1): week_row[str(d)] = weekdays_map[calendar.weekday(year, month, d)]
+        template_data.append(week_row)
+
+        for n in all_staff:
+            row = {
+                "姓名": n,
+                "屬性": st.session_state.fixed.get(n, "無 (三班混合)"),
+                "上月最後班": st.session_state.prev_status.get(n, {}).get("shift", "Off"),
+                "月底連上天數": st.session_state.prev_streak.get(n, 0)
+            }
+            for d in range(1, num_days + 1):
+                row[str(d)] = st.session_state.daily_shifts.get(n, {}).get(d, "")
+            template_data.append(row)
+            
+        df_template = pd.DataFrame(template_data)
+        output_template = io.BytesIO()
+        with pd.ExcelWriter(output_template, engine='xlsxwriter') as writer:
+            df_template.to_excel(writer, index=False, sheet_name='預班表')
+            workbook = writer.book
+            worksheet = writer.sheets['預班表']
+            weekend_format = workbook.add_format({'bg_color': '#FFF2CC', 'align': 'center'}) 
+            weekday_format = workbook.add_format({'align': 'center'})
+            worksheet.set_column('A:A', 14)
+            worksheet.set_column('B:B', 14) 
+            worksheet.set_column('C:D', 10) 
+            
+            for d in range(1, num_days + 1):
+                wd = calendar.weekday(year, month, d)
+                col_idx = 3 + d 
+                if wd >= 5: worksheet.set_column(col_idx, col_idx, 6, weekend_format)
+                else: worksheet.set_column(col_idx, col_idx, 6, weekday_format)
+            worksheet.freeze_panes(2, 4)
+            
+        st.download_button("📥 下載 Excel 預班表", output_template.getvalue(), f"{year}年{month}月_打碼預班表.xlsx", type="primary", use_container_width=True)
+        
+        st.write("---")
+        st.write("**第二步：上傳排好的 Excel**")
+        uploaded_file = st.file_uploader("上傳 Excel 或 CSV", type=["xlsx", "csv"], label_visibility="collapsed")
+        if uploaded_file is not None:
+            if st.button("🚀 執行智慧匯入", use_container_width=True):
+                try:
+                    if uploaded_file.name.endswith('.csv'): df_in = pd.read_csv(uploaded_file)
+                    else: df_in = pd.read_excel(uploaded_file)
+                    df_in.columns = df_in.columns.astype(str).str.strip()
+                    df_in = df_in.fillna("")
+                    not_found_names = [] 
+                    for index, row in df_in.iterrows():
+                        name = str(row.get("姓名", "")).strip()
+                        if not name or "星期" in name or "日期" in name or "總計" in name or "小計" in name or "血腫" in name and "組" in name or "安寧" in name and "組" in name or "護理長" in name and "】" in name: 
+                            continue 
+                        if name not in all_staff:
+                            not_found_names.append(name)
+                            continue 
+                            
+                        prop_col = "屬性" if "屬性" in df_in.columns else ("班別" if "班別" in df_in.columns else ("固定班" if "固定班" in df_in.columns else None))
+                        if prop_col:
+                            fv = str(row[prop_col]).strip().upper()
+                            if any(x in fv for x in ['新', '純白']): new_fix = "新人 (純白班)"
+                            elif '前D後E' in fv or '前白後小' in fv: new_fix = "前D後E"
+                            elif any(x in fv for x in ['D+E', 'DE混合', '白小', '混合 (D+E)']): new_fix = "混合 (D+E)"
+                            elif any(x in fv for x in ['E+N', 'EN混合', '小大', '混合 (E+N)']): new_fix = "混合 (E+N)"
+                            elif any(x in fv for x in ['D+N', 'DN混合', '白大', '混合 (D+N)']): new_fix = "混合 (D+N)"
+                            elif any(x in fv for x in ['D', '白']): new_fix = "固定白 (D)"
+                            elif any(x in fv for x in ['E', '小']): new_fix = "固定小 (E)"
+                            elif any(x in fv for x in ['N', '大']): new_fix = "固定大 (N)"
+                            else: new_fix = "無 (三班混合)"
+                            st.session_state.fixed[name] = new_fix
+                            st.session_state[f"fix_{name}"] = new_fix 
+
+                        last_col = "上月" if "上月" in df_in.columns else ("上月最後班" if "上月最後班" in df_in.columns else None)
+                        if last_col:
+                            lv = str(row[last_col]).strip().upper()
+                            if any(x in lv for x in ['OFF', '休', '0', 'O']): new_lv = 'Off'
+                            elif 'D' in lv or '支-D' in lv or '支D' in lv: new_lv = 'D'
+                            elif 'L' in lv: new_lv = 'L'
+                            elif 'E' in lv or '支-E' in lv or '支E' in lv: new_lv = 'E'
+                            elif 'N' in lv or '支-N' in lv or '支N' in lv: new_lv = 'N'
+                            else: new_lv = 'Off'
+                            st.session_state.prev_status[name] = {'shift': new_lv}
+                            st.session_state[f"ps_{name}"] = new_lv 
+
+                        streak_col = "天數" if "天數" in df_in.columns else ("月底連上天數" if "月底連上天數" in df_in.columns else None)
+                        if streak_col:
+                            streak_val = str(row[streak_col]).strip()
+                            try:
+                                sv = int(float(streak_val))
+                                st.session_state.prev_streak[name] = sv
+                                st.session_state[f"streak_{name}"] = sv
+                            except:
+                                st.session_state.prev_streak[name] = 0
+                                st.session_state[f"streak_{name}"] = 0
+                        
+                        st.session_state.daily_shifts[name] = {}
+                        for d in range(1, num_days + 1):
+                            col_str = str(d)
+                            date_col_str = f"{month}/{d}"
+                            val = ""
+                            if col_str in df_in.columns: val = str(row[col_str]).strip().upper()
+                            elif date_col_str in df_in.columns: val = str(row[date_col_str]).strip().upper()
+                            
+                            if val:
+                                if val in ['OFF①', 'OFF1', '休①']: val = 'Off1'
+                                elif val in ['OFF②', 'OFF2', '休②']: val = 'Off2'
+                                elif val == 'ACLS': val = 'ACLS'
+                                elif val in ['上課', '課程']: val = '上課'
+                                elif val in ['OFF', '休', '0', 'O', 'OF']: val = 'Off'
+                                elif val in ['48', '4-8']: val = '4-8'
+                                elif val in ['18', '1-8']: val = '1-8'  
+                                elif val in ['128', '12-8']: val = '12-8'
+                                elif val in ['812', '8-12']: val = '8-12'
+                                elif val in ['M', '行政']: val = 'M'
+                                elif val in ['公', '公假']: val = '公'
+                                elif val in ['L', 'LEADER']: val = 'L'
+                                elif val in ['支-D', '支援白', '支D', 'ND-D', 'NDD']: val = '支-D'
+                                elif val in ['支-E', '支援小', '支E', 'ND-E', 'NDE']: val = '支-E'
+                                elif val in ['支-N', '支援大夜', '支N', '支大夜', 'ND-N', 'NDN']: val = '支-N'
+                                elif val in ['D/E', 'DE', 'D或E']: val = 'D/E' 
+                                elif val in ['E/4-8', 'E/48']: val = 'E/4-8' 
+                                elif val in ['勿N', '不N', '非N', '-N']: val = '勿N'
+                                elif val in ['勿D', '不D', '非D', '-D']: val = '勿D'
+                                elif val in ['勿E', '不E', '非E', '-E']: val = '勿E'
+                                if val in SHIFTS or val in ['D/E', 'E/4-8', '勿N', '勿D', '勿E', 'Off1', 'Off2', 'ACLS', '上課']:
+                                    st.session_state.daily_shifts[name][d] = val
+                    if not_found_names: st.error(f"🚨 警告！Excel 裡這些名字對不上：{', '.join(not_found_names)}")
+                    else: st.success("✅ 匯入成功！")
+                except Exception as e:
+                    st.error(f"檔案讀取失敗: {e}")
+                st.rerun()
+
+    # 🔥 結合體質設定的人員總表 🔥
+    with st.expander("👥 人員與身分管理 (自訂作息極限)", expanded=False):
+        st.write("💡 直接在表格內編輯姓名、設定組別、勾選身分，並**自訂每個人的極限連上/連休天數**！")
+        
+        staff_rows = []
+        for n in heme_staff: 
+            p_set = staff_settings.get(n, {})
+            staff_rows.append({"組別": "🩸 血腫組", "姓名": n, "可當Leader": n in heme_leaders, "資深(N2+)": n in heme_n2, "最多連上(天)": p_set.get('max_w', 5), "最多連休(天)": p_set.get('max_o', 4)})
+        for n in pall_staff: 
+            p_set = staff_settings.get(n, {})
+            staff_rows.append({"組別": "🕊️ 安寧組", "姓名": n, "可當Leader": n in pall_leaders, "資深(N2+)": n in pall_n2, "最多連上(天)": p_set.get('max_w', 5), "最多連休(天)": p_set.get('max_o', 4)})
+        
+        hn_set = staff_settings.get(hn_name, {})
+        staff_rows.append({"組別": "👩‍⚕️ 護理長", "姓名": hn_name, "可當Leader": True, "資深(N2+)": True, "最多連上(天)": hn_set.get('max_w', 5), "最多連休(天)": hn_set.get('max_o', 4)})
+        
+        df_staff = pd.DataFrame(staff_rows)
+        
+        edited_df = st.data_editor(
+            df_staff,
+            column_config={
+                "組別": st.column_config.SelectboxColumn("組別", options=["🩸 血腫組", "🕊️ 安寧組", "👩‍⚕️ 護理長"], required=True),
+                "姓名": st.column_config.TextColumn("姓名", required=True),
+                "可當Leader": st.column_config.CheckboxColumn("可當Leader", default=False),
+                "資深(N2+)": st.column_config.CheckboxColumn("資深(N2+)", default=False),
+                "最多連上(天)": st.column_config.NumberColumn("最多連上(天)", min_value=2, max_value=7, default=5, step=1),
+                "最多連休(天)": st.column_config.NumberColumn("最多連休(天)", min_value=1, max_value=15, default=4, step=1),
+            },
+            num_rows="dynamic", use_container_width=True, hide_index=True
+        )
+
+        if st.button("💾 儲存名單與個人設定", use_container_width=True, type="primary"):
+            valid_df = edited_df[edited_df['姓名'].astype(str).str.strip() != '']
+            new_heme = valid_df[valid_df["組別"] == "🩸 血腫組"]["姓名"].astype(str).str.strip().tolist()
+            new_pall = valid_df[valid_df["組別"] == "🕊️ 安寧組"]["姓名"].astype(str).str.strip().tolist()
+            new_hn_list = valid_df[valid_df["組別"] == "👩‍⚕️ 護理長"]["姓名"].astype(str).str.strip().tolist()
+            new_hn = new_hn_list[0] if new_hn_list else DEFAULT_HN
+            
+            new_h_leaders = valid_df[(valid_df["組別"] == "🩸 血腫組") & (valid_df["可當Leader"] == True)]["姓名"].astype(str).str.strip().tolist()
+            new_p_leaders = valid_df[(valid_df["組別"] == "🕊️ 安寧組") & (valid_df["可當Leader"] == True)]["姓名"].astype(str).str.strip().tolist()
+            
+            new_h_n2 = valid_df[(valid_df["組別"] == "🩸 血腫組") & (valid_df["資深(N2+)"] == True)]["姓名"].astype(str).str.strip().tolist()
+            new_p_n2 = valid_df[(valid_df["組別"] == "🕊️ 安寧組") & (valid_df["資深(N2+)"] == True)]["姓名"].astype(str).str.strip().tolist()
+
+            new_settings = {}
+            for _, row in valid_df.iterrows():
+                n_name = str(row['姓名']).strip()
+                new_settings[n_name] = {'max_w': int(row['最多連上(天)']), 'max_o': int(row['最多連休(天)'])}
+
+            staff_data['heme'] = new_heme
+            staff_data['pall'] = new_pall
+            staff_data['hn'] = new_hn
+            staff_data['heme_leaders'] = new_h_leaders
+            staff_data['pall_leaders'] = new_p_leaders
+            staff_data['heme_n2'] = new_h_n2
+            staff_data['pall_n2'] = new_p_n2
+            staff_data['staff_settings'] = new_settings
+            save_staff_data(staff_data)
+            st.success("🎉 儲存成功！體質設定已永久綁定人員名單。請重新整理網頁套用。")
+            st.rerun()
+
+    st.write("---")
+    st.write("⚖️ **核心排班規則設定**")
+    
+    # 🔥 自動計算應休天數模組 🔥
+    st.markdown("**🎈 行事曆與應休天數自動計算**")
+    holiday_dates = st.multiselect("請勾選本月「國定假日」(系統會自動幫您加總至基本應休)", list(range(1, num_days+1)))
+    
+    num_weekends = sum(1 for d in range(1, num_days + 1) if calendar.weekday(year, month, d) >= 5)
+    auto_min_off = num_weekends + len(holiday_dates)
+    
+    st.info(f"💡 系統精算：本月週末 **{num_weekends}** 天 + 國定假日 **{len(holiday_dates)}** 天 = 基本應休 **{auto_min_off}** 天")
+    
+    st.markdown("**🏖️ 休假與公平性**")
+    col1, col2 = st.columns(2)
+    min_off_days = col1.number_input("📉 最少休假天數", 0, 31, auto_min_off)
+    max_off_days = col2.number_input("📈 最多休假天數", 0, 31, auto_min_off + 2)
+    allowed_off_gap = st.slider("⚖️ 允許休假天數最大落差", 0, 10, 4)
+    balance_48_weight = st.slider("⚖️ 4-8 班次均分防護 (越高越平均)", 0, 1000, 500)
+    
+    st.markdown("**⚙️ 全域排班特殊權限**")
+    allow_iso_work = st.checkbox("🌟 允許單日上班 (增加排班彈性)", value=True)
+
+    st.markdown("**🛡️ 隱藏防護網已啟動 (免設定)**")
+    st.info("✓ 阿長 Off/M 時強制必排 L\n\n✓ 資深覆蓋兩組合併 (D/E/N各至少1名N2+)\n\n✓ N接E軟性保護不硬擋、連續大夜上限4\n\n✓ D/8-12、E/4-8同類別\n\n✓ 4-8僅固定E與綜合班、組內平衡\n\n✓ Off①②優先權、未實現列清單\n\n✓ 血腫安寧分開、支班僅手動指派")
+    
+    st.write("---")
+    st.write("🐣 **新人防撞班與訓練設定**")
+    newbie_list = st.multiselect("選擇訓練人員 (連續訓練 + 跟資深同班 + 訓練日折抵 4-8)", active_staff)
+    train_shift = st.selectbox("訓練班別", ['N', 'E'], index=0)
+    train_days = st.number_input("訓練天數", 1, 7, 2)
+    train_consecutive = st.checkbox("訓練連續天數", value=True)
+
+# --- 5. 人員卡片 ---
+def render_staff_card(name, year, month, is_hn=False):
+    fix_status = st.session_state.fixed.get(name, "無 (三班混合)")
+    is_leader = name in heme_leaders or name in pall_leaders
+    base_icon = "🌟" if is_leader else "🟢"
+    icon = "👑" if is_hn else ("🐣" if "新" in fix_status else ("☀️" if "白" in fix_status else ("🌙" if "小" in fix_status else ("✨" if "大" in fix_status else base_icon))))
+    
+    with st.expander(f"{icon} {name}  |  狀態: {fix_status}", expanded=False):
+        if not is_hn:
+            c1, c2, c3 = st.columns([1, 1, 2])
+            with c1:
+                if f"ps_{name}" not in st.session_state: st.session_state[f"ps_{name}"] = st.session_state.prev_status.get(name, {}).get('shift', 'Off')
+                new_s = st.selectbox("上月最後天", ['Off', 'D', 'E', 'N', 'L', '支-D', '支-E', '支-N'], key=f"ps_{name}")
+                st.session_state.prev_status[name] = {'shift': new_s}
+            with c2:
+                if f"streak_{name}" not in st.session_state: st.session_state[f"streak_{name}"] = st.session_state.prev_streak.get(name, 0)
+                st.session_state.prev_streak[name] = st.number_input("月底連上天數", 0, 15, key=f"streak_{name}")
+            with c3:
+                opts_f = ["無 (三班混合)", "混合 (D+E)", "混合 (E+N)", "混合 (D+N)", "固定白 (D)", "固定小 (E)", "固定大 (N)", "新人 (純白班)", "前D後E"]
+                if f"fix_{name}" not in st.session_state:
+                    cur = st.session_state.fixed.get(name, "無 (三班混合)")
+                    st.session_state[f"fix_{name}"] = cur if cur in opts_f else "無 (三班混合)"
+                st.session_state.fixed[name] = st.selectbox("本月固定班", opts_f, key=f"fix_{name}")
+
+        st.divider()
+        cols = st.columns(7)
+        for i, w in enumerate(['一', '二', '三', '四', '五', '六', '日']):
+            cols[i].markdown(f"<div style='text-align: center; color: gray; font-size: 0.8em'>{w}</div>", unsafe_allow_html=True)
+        for week in calendar.monthcalendar(year, month):
+            cols = st.columns(7)
+            for i, day in enumerate(week):
+                with cols[i]:
+                    if day != 0:
+                        current_val = st.session_state.daily_shifts.get(name, {}).get(day)
+                        label = f"{day}\n{current_val}" if current_val else str(day)
+                        btn_type = "primary" if current_val and current_val != 'L' else ("secondary" if not current_val else "primary")
+                        if day in holiday_dates: label = "🔴" + label
+                        st.button(label, key=f"b_{name}_{day}", type=btn_type, use_container_width=True)
+
+# --- 6. 主畫面 Tabs ---
+tab_heme, tab_pall, tab_run = st.tabs(["🩸 血腫組", "🕊️ 安寧組", "🚀 產生班表"])
+
+with tab_heme:
+    for name in heme_staff: render_staff_card(name, year, month)
+
+with tab_pall:
+    for name in pall_staff: render_staff_card(name, year, month)
+    st.divider()
+    st.subheader("👩‍⚕️ 護理長 (手動排班)")
+    render_staff_card(hn_name, year, month, is_hn=True)
+
+with tab_run:
+    if st.button("🚀 啟動排班", type="primary", use_container_width=True):
+        with st.spinner("v6.9 運算中... (公平權重 + 連續訓練 + 帳本平衡)"):
+            inp = RosterInput(int(year), int(month), list(holiday_dates))
+            inp.rules['allowed_off_gap'] = int(allowed_off_gap)
+            inp.rules['weights']['dev_48'] = max(100, int(balance_48_weight))
+            for group, members in [('血腫', heme_staff), ('安寧', pall_staff), ('護理長', [hn_name])]:
+                for n in members:
+                    p_set = staff_settings.get(n, {})
+                    inp.staff.append({
+                        'group': group, 'name': n,
+                        'leader': n in heme_leaders or n in pall_leaders or group == '護理長',
+                        'senior': n in heme_n2 or n in pall_n2 or group == '護理長',
+                        'attr': st.session_state.fixed.get(n, "無 (三班混合)"),
+                        'max_w': int(p_set.get('max_w', 5)), 'max_o': int(p_set.get('max_o', 4)),
+                        'prev': st.session_state.prev_status.get(n, {}).get('shift', 'Off'),
+                        'prev_streak': int(st.session_state.prev_streak.get(n, 0)),
+                    })
+                    inp.requests[n] = dict(st.session_state.daily_shifts.get(n, {}))
+                    inp.ledger[n] = {'prev_48': 0, 'prev_weekend_work': 0, 'prev_l': 0}
+            # 每日人力（沿用左側控制台設定，含安寧分段）
+            inp.demand_by_day = {}
+            for d in range(1, num_days + 1):
+                wd = calendar.weekday(int(year), int(month), d)
+                hol = d in holiday_dates
+                if wd < 5 and not hol:
+                    h = {'D': h_wd_d, 'E': h_wd_e, 'N': h_wd_n, '4-8': h_wd_48}
+                elif wd == 5 and not hol:
+                    h = {'D': h_sa_d, 'E': h_sa_e, 'N': h_sa_n, '8-12': h_sa_812}
+                else:
+                    h = {'D': h_su_d, 'E': h_su_e, 'N': h_su_n}
+                if wd < 5 and not hol:
+                    if wd == 4:
+                        p = {'D': p_f_d, 'E': p_f_e, 'N': p_f_n, '4-8': p_f_48, '12-8': p_f_128}
+                    elif p_split_enable:
+                        if d < p_split_day:
+                            p = {'D': p_mth_d_1, 'E': p_mth_e_1, 'N': p_mth_n_1, '4-8': p_mth_48_1, '12-8': p_mth_128_1}
+                        else:
+                            p = {'D': p_mth_d_2, 'E': p_mth_e_2, 'N': p_mth_n_2, '4-8': p_mth_48_2, '12-8': p_mth_128_2}
+                    else:
+                        p = {'D': p_mth_d, 'E': p_mth_e, 'N': p_mth_n, '4-8': p_mth_48, '12-8': p_mth_128}
+                else:
+                    p = {'D': p_we_d, 'E': p_we_e, 'N': p_we_n}
+                inp.demand_by_day[d] = {'血腫': h, '安寧': p}
+            inp.training = [{'name': n, 'shift': train_shift, 'days': int(train_days),
+                             'consecutive': bool(train_consecutive)} for n in newbie_list]
+            result = solve(inp)
+            if result['roster'] is None:
+                st.error(f"❌ 無解 ({result['status']})：請放寬休假天數或檢查預班衝突")
+            else:
+                st.success(f"✅ 排班完成（{result['status']}"
+                           + ("，可行解不保證最公平" if result['status'] == 'FEASIBLE' else "，已證明最佳") + "）")
+                if result.get('shortfalls'):
+                    st.error("🚨 缺班：" + "、".join(f"{d}日{g}{sh}缺{v}" for g, d, sh, v in result['shortfalls']))
+                if result.get('unmet'):
+                    st.warning("⚠️ 未實現預班：" + "、".join(f"{n} {d}日{c}" for n, d, c in result['unmet']))
+                problems = validate(inp, result['roster'])
+                if problems:
+                    st.warning("獨立檢查提醒：")
+                    for prob in problems[:30]:
+                        st.write("- " + prob)
+                rows = []
+                for s in inp.staff:
+                    row = {'組別': s['group'], '姓名': s['name'], '屬性': s['attr']}
+                    for d in range(1, num_days + 1):
+                        row[str(d)] = result['roster'][s['name']][d - 1]
+                    rows.append(row)
+                st.markdown("### 📊 排班結果總覽 (可左右滑動)")
+                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+                st.write("---"); st.write("### 📊 本月公平性檢查")
+                st.dataframe(fairness_table(inp, result['roster']), use_container_width=True, hide_index=True)
+                st.download_button("📥 下載 v6.9 Excel (班表/公平性/未實現/下月帳本)",
+                                   export_workbook(inp, result),
+                                   f"{int(year)}年{int(month)}月_排班表_v69.xlsx",
+                                   type="primary", use_container_width=True)
