@@ -71,7 +71,7 @@ DEFAULT_RULES = {
     'allowed_off_gap': 4,
     'senior_scope': 'combined',  # combined=兩組合併(原v6.7) / group=各組各班別
     'weights': {
-        'shortfall': 1000000, 'senior': 50000, 'leader_missing': 20000,
+        'shortfall': 1000000, 'senior': 50000, 'leader_missing': 200000,
         'streak': 3000, 'fragmentation': 1500, 'n_to_e': 800,
         'dev_48': 600, 'weekend_dev': 500, 'category_change': 300,
         'off_gap': 1000, 'off_dev': 3000, 'l_dev': 600, 'surplus': 8000,
@@ -565,12 +565,13 @@ def solve(inp: RosterInput):
     # ---- 每日人力（兩組分開）+ 資深覆蓋（各組各大類）+ L 共用
     hn = inp.hn
     hn_req = inp.requests.get(hn['name'], {}) if hn else {}
+    hn_assist = {}  # 阿長預設空著，L 排不出才協助
     leaders = [s['name'] for s in active if s['leader']]
     for d in range(1, nd + 1):
         dtype = day_type(inp.year, inp.month, d, inp.holidays)
         is_weekday = calendar.weekday(inp.year, inp.month, d) < 5 and d not in inp.holidays
         for group, members in groups.items():
-            demand = getattr(inp, 'demand_by_day', {}).get(d, {}).get(group) or inp.demand.get((group, dtype), {})
+            demand = inp.demand.get((group, dtype), {})
             for sh, need in demand.items():
                 if sh not in IDX:
                     continue
@@ -615,9 +616,13 @@ def solve(inp: RosterInput):
             elif hn_code == 'L':
                 m.Add(sum(x[n, d, 'L'] for n in names) == manual_l)
             else:
+                # 阿長空著 = 備援：先排同仁 Leader，真的排不出才請阿長協助 L
                 m.Add(sum(x[n, d, 'L'] for n in names) <= max(1, manual_l))
+                assist = m.NewBoolVar(f'hn_assist_{d}')
+                hn_assist[d] = assist
                 sf = m.NewIntVar(0, 1, f'sfL_{d}')
-                m.Add(sum(x[n, d, 'L'] for n in leaders) + sf >= 1)
+                m.Add(sum(x[n, d, 'L'] for n in leaders) + assist + sf >= 1)
+                penalties.append((assist, 190000))
                 penalties.append((sf, W['leader_missing']))
         else:
             for n in names:
@@ -659,7 +664,8 @@ def solve(inp: RosterInput):
         eligible = [n for n in members if can_48(by_name[n]['attr'])]
         if not eligible:
             continue
-        total_48 = sum((getattr(inp, 'demand_by_day', {}).get(d, {}).get(group) or inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})).get('4-8', 0) for d in range(1, nd + 1))
+        total_48 = sum(inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})
+                       .get('4-8', 0) for d in range(1, nd + 1))
         target = round(total_48 / len(eligible))
         for n in eligible:
             cnt = sum(x[n, d, '4-8'] for d in range(1, nd + 1))
@@ -689,7 +695,8 @@ def solve(inp: RosterInput):
     for s in inp.staff:
         n = s['name']
         if s['group'] == '護理長':
-            roster[n] = [hn_req.get(d, 'Off') if hn_req.get(d) in SHIFTS else 'Off'
+            roster[n] = [('L' if d in hn_assist and solver.Value(hn_assist[d])
+                          else hn_req.get(d, 'Off') if hn_req.get(d) in SHIFTS else 'Off')
                          for d in range(1, nd + 1)]
         else:
             roster[n] = [next(sh for sh in SHIFTS if solver.Value(x[n, d, sh]))
@@ -702,7 +709,8 @@ def solve(inp: RosterInput):
     short = [(g, d, sh, solver.Value(v)) for g, d, sh, v in shortfalls if solver.Value(v)]
     return {'status': 'OPTIMAL' if status == cp_model.OPTIMAL else 'FEASIBLE',
             'roster': roster, 'unmet': unmet, 'shortfalls': short,
-            'objective': solver.ObjectiveValue()}
+            'objective': solver.ObjectiveValue(),
+            'hn_assist': [d for d, v in hn_assist.items() if solver.Value(v)]}
 
 
 # ---------------------------------------------------------------- 驗證 / 輸出
@@ -735,7 +743,7 @@ def validate(inp: RosterInput, roster):
         dtype = day_type(inp.year, inp.month, d, inp.holidays)
         for group in ('血腫', '安寧'):
             members = [s['name'] for s in inp.active if s['group'] == group]
-            demand = getattr(inp, 'demand_by_day', {}).get(d, {}).get(group) or inp.demand.get((group, dtype), {})
+            demand = inp.demand.get((group, dtype), {})
             counts = Counter(roster[n][d - 1] for n in members)
             for sh, need in demand.items():
                 if sh == '4-8' and any(
@@ -1311,6 +1319,9 @@ with tab_run:
                            + ("，可行解不保證最公平" if result['status'] == 'FEASIBLE' else "，已證明最佳") + "）")
                 if result.get('shortfalls'):
                     st.error("🚨 缺班：" + "、".join(f"{d}日{g}{sh}缺{v}" for g, d, sh, v in result['shortfalls']))
+                if result.get('hn_assist'):
+                    st.info("👩‍⚕️ 阿長協助 L 日期：" + "、".join(f"{d}日" for d in result['hn_assist'])
+                            + "（同仁 Leader 排不出才安排）")
                 if result.get('unmet'):
                     st.warning("⚠️ 未實現預班：" + "、".join(f"{n} {d}日{c}" for n, d, c in result['unmet']))
                 problems = validate(inp, result['roster'])
