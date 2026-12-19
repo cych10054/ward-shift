@@ -1,836 +1,3 @@
-"""護理排班核心 v6.9 — Excel 為唯一真相來源。
-
-規則（依現場修正）:
-- 血腫 / 安寧分開排，只有 L 共用；支-D/支-E/支-N 僅中央手動指派，系統不自動排。
-- N/E 後隔天不可接早班類；早班類後隔天不可接 N（硬規則，含跨月）。
-- N 接 E 不硬擋（人力不足），只加軟性罰分；連續大夜上限 4。
-- D 與 8-12、E 與 4-8 為同一班別類別（4 小時 vs 8 小時），跳班只算大類。
-- 4-8 僅固定 E 與綜合班人員可上，兩組分開平衡，含上月帳本。
-- Off①/Off②/一般 Off/指定班為高權重軟約束，未實現會列清單，不會整張無解。
-- ACLS / 上課算休假，保留標籤。
-- 訓練為連續區塊，同組資深同班別，訓練日該組 4-8 需求折抵為 0。
-"""
-from __future__ import annotations
-
-import calendar
-import io
-import json
-from collections import Counter, defaultdict
-
-import pandas as pd
-from ortools.sat.python import cp_model
-
-SHIFTS = ['Off', 'D', 'E', 'N', '12-8', '4-8', '8-12', '1-8', 'M', '公', 'L',
-          '支-D', '支-E', '支-N']
-IDX = {s: i for i, s in enumerate(SHIFTS)}
-CAT = {'D': 'D', '8-12': 'D', 'L': 'D', '支-D': 'D', 'M': 'D', '公': 'D',
-       'E': 'E', '12-8': 'E', '4-8': 'E', '1-8': 'E', '支-E': 'E',
-       'N': 'N', '支-N': 'N'}
-WISH_WEIGHT = {'Off1': 20000, 'Off2': 8000, 'Off': 3000, 'ACLS': 20000, '上課': 20000}
-REST_LABELS = set(WISH_WEIGHT)
-
-DEFAULT_STAFF = [
-    # 組別, 姓名, Leader, 資深, 屬性
-    ('血腫', '血腫-蔡O樺', True, True, '固定大 (N)'),
-    ('血腫', '血腫-吳O茹', True, True, '無 (三班混合)'),
-    ('血腫', '血腫-張O葳', True, True, '固定小 (E)'),
-    ('血腫', '血腫-葉O菁', False, True, '固定白 (D)'),
-    ('血腫', '血腫-蔡O蓁', False, True, '無 (三班混合)'),
-    ('血腫', '血腫-呂O岑', False, False, '固定白 (D)'),
-    ('血腫', '血腫-洪O蔚', False, False, '無 (三班混合)'),
-    ('安寧', '安寧-龔O如', True, True, '固定小 (E)'),
-    ('安寧', '安寧-葉O敏', True, True, '無 (三班混合)'),
-    ('安寧', '安寧-潘O菁', True, True, '固定白 (D)'),
-    ('安寧', '安寧-張O嘉', True, True, '固定大 (N)'),
-    ('安寧', '安寧-沈O叡', False, True, '固定白 (D)'),
-    ('安寧', '安寧-許O禎', False, True, '固定小 (E)'),
-    ('安寧', '安寧-吳O萍', False, True, '無 (三班混合)'),
-    ('安寧', '安寧-劉O君', False, True, '固定小 (E)'),
-    ('安寧', '安寧-鐘O淇', False, False, '固定白 (D)'),
-    ('安寧', '安寧-洪O安', False, False, '固定大 (N)'),
-    ('安寧', '安寧-陳O柔', False, False, '固定白 (D)'),
-    ('安寧', '安寧-黃O柔', False, False, '無 (三班混合)'),
-    ('安寧', '安寧-李O軒', False, False, '固定大 (N)'),
-    ('護理長', '護理長-林O穎', True, True, '無 (三班混合)'),
-]
-
-DEFAULT_DEMAND = {
-    # (組別, 日型) -> {班別: 人數}; 日型: 平日/週六/週日假日; 安寧平日含週五
-    ('血腫', '平日'): {'D': 2, 'E': 1, 'N': 1, '4-8': 1},
-    ('血腫', '週六'): {'D': 1, 'E': 1, 'N': 1, '8-12': 1},
-    ('血腫', '週日假日'): {'D': 1, 'E': 1, 'N': 1},
-    ('安寧', '平日'): {'D': 4, 'E': 2, 'N': 2, '4-8': 1, '12-8': 0},
-    ('安寧', '週六'): {'D': 3, 'E': 2, 'N': 2},
-    ('安寧', '週日假日'): {'D': 3, 'E': 2, 'N': 2},
-}
-
-DEFAULT_RULES = {
-    'solve_seconds': 180,
-    'max_consecutive_night': 4,
-    'fixed_min_days': 15,
-    'allowed_off_gap': 4,
-    'senior_scope': 'combined',  # combined=兩組合併(原v6.7) / group=各組各班別
-    'weights': {
-        'shortfall': 1000000, 'senior': 50000, 'leader_missing': 200000,
-        'streak': 3000, 'fragmentation': 1500, 'n_to_e': 800,
-        'dev_48': 600, 'weekend_dev': 500, 'category_change': 300,
-        'off_gap': 1000, 'off_dev': 3000, 'l_dev': 600, 'surplus': 8000,
-    },
-}
-
-
-def normalize_cell(val):
-    v = str(val).strip().upper().replace(' ', '')
-    if v in ('', 'NAN', 'NONE'):
-        return ''
-    if v in ('OFF①', 'OFF1', '休①'):
-        return 'Off1'
-    if v in ('OFF②', 'OFF2', '休②'):
-        return 'Off2'
-    if v == 'ACLS':
-        return 'ACLS'
-    if v in ('上課', '課程'):
-        return '上課'
-    if v in ('OFF', '休', 'O', '0', 'OF'):
-        return 'Off'
-    aliases = {'48': '4-8', '18': '1-8', '128': '12-8', '812': '8-12',
-               '行政': 'M', '公假': '公', 'LEADER': 'L',
-               '支D': '支-D', '支E': '支-E', '支N': '支-N',
-               'DE': 'D/E', 'E/48': 'E/4-8',
-               '不N': '勿N', '不D': '勿D', '不E': '勿E'}
-    return aliases.get(v, v)
-
-
-def normalize_attr(val):
-    v = str(val).strip().upper()
-    if '前D後E' in v or '前白後小' in v:
-        return '前D後E'
-    if any(x in v for x in ('新', '純白')):
-        return '新人 (純白班)'
-    if any(x in v for x in ('D+E', 'DE混合', '白小')):
-        return '混合 (D+E)'
-    if any(x in v for x in ('E+N', 'EN混合', '小大')):
-        return '混合 (E+N)'
-    if any(x in v for x in ('D+N', 'DN混合', '白大')):
-        return '混合 (D+N)'
-    if v in ('D', '白', '固定白', '固定白 (D)'):
-        return '固定白 (D)'
-    if v in ('E', '小', '固定小', '固定小 (E)'):
-        return '固定小 (E)'
-    if v in ('N', '大', '固定大', '固定大 (N)'):
-        return '固定大 (N)'
-    return '無 (三班混合)'
-
-
-def can_48(attr):
-    """4-8 僅固定 E 與綜合班（含 D+E / E+N / 前D後E）可上。"""
-    return ('固定小' in attr or '無' in attr or '混合 (D+E)' in attr
-            or '混合 (E+N)' in attr or '前D後E' in attr)
-
-
-def allowed_categories(attr, day, num_days):
-    if '新人' in attr or '固定白' in attr:
-        return {'D'}
-    if '固定小' in attr:
-        return {'E'}
-    if '固定大' in attr:
-        return {'N'}
-    if '混合 (D+E)' in attr:
-        return {'D', 'E'}
-    if '混合 (E+N)' in attr:
-        return {'E', 'N'}
-    if '混合 (D+N)' in attr:
-        return {'D', 'N'}
-    if '前D後E' in attr:
-        return {'D'} if day <= num_days // 2 else {'E'}
-    return {'D', 'E', 'N'}
-
-
-def day_type(year, month, d, holidays):
-    wd = calendar.weekday(year, month, d)
-    if d in holidays or wd == 6:
-        return '週日假日'
-    if wd == 5:
-        return '週六'
-    return '平日'
-
-
-class RosterInput:
-    def __init__(self, year, month, holidays=None):
-        self.year, self.month = year, month
-        self.num_days = calendar.monthrange(year, month)[1]
-        self.holidays = set(holidays or [])
-        self.staff = []          # dict: group,name,leader,senior,attr,max_w,max_o,prev,prev_streak
-        self.requests = {}       # name -> {day: code}
-        self.demand = {k: dict(v) for k, v in DEFAULT_DEMAND.items()}
-        self.rules = json.loads(json.dumps(DEFAULT_RULES))
-        self.ledger = {}         # name -> {'prev_48':int,'prev_weekend_work':int,'prev_l':int}
-        self.training = []       # dict: name, shift, days, consecutive
-        self.unknown_cells = []
-
-    @property
-    def hn(self):
-        return next((s for s in self.staff if s['group'] == '護理長'), None)
-
-    @property
-    def active(self):
-        return [s for s in self.staff if s['group'] != '護理長']
-
-    def required_off(self):
-        weekends = sum(1 for d in range(1, self.num_days + 1)
-                       if calendar.weekday(self.year, self.month, d) >= 5)
-        extra_holidays = sum(1 for d in self.holidays
-                             if calendar.weekday(self.year, self.month, d) < 5)
-        return weekends + extra_holidays
-
-    def to_json(self):
-        return json.dumps({
-            'year': self.year, 'month': self.month, 'holidays': sorted(self.holidays),
-            'staff': self.staff,
-            'requests': {n: {str(d): c for d, c in r.items()} for n, r in self.requests.items()},
-            'demand': {f'{g}|{t}': v for (g, t), v in self.demand.items()},
-            'rules': self.rules, 'ledger': self.ledger, 'training': self.training,
-        }, ensure_ascii=False, indent=2)
-
-    @classmethod
-    def from_json(cls, text):
-        data = json.loads(text)
-        obj = cls(data['year'], data['month'], data.get('holidays', []))
-        obj.staff = data['staff']
-        obj.requests = {n: {int(d): c for d, c in r.items()}
-                        for n, r in data.get('requests', {}).items()}
-        obj.demand = {tuple(k.split('|')): v for k, v in data.get('demand', {}).items()}
-        obj.rules = data.get('rules', obj.rules)
-        obj.ledger = data.get('ledger', {})
-        obj.training = data.get('training', [])
-        return obj
-
-
-def default_input(year, month, holidays=None):
-    obj = RosterInput(year, month, holidays)
-    for group, name, leader, senior, attr in DEFAULT_STAFF:
-        obj.staff.append({'group': group, 'name': name, 'leader': leader,
-                          'senior': senior, 'attr': attr, 'max_w': 5, 'max_o': 4,
-                          'prev': 'Off', 'prev_streak': 0})
-        obj.requests[name] = {}
-        obj.ledger[name] = {'prev_48': 0, 'prev_weekend_work': 0, 'prev_l': 0}
-    return obj
-
-
-# ---------------------------------------------------------------- Excel I/O
-def make_template(inp: RosterInput) -> bytes:
-    out = io.BytesIO()
-    with pd.ExcelWriter(out, engine='openpyxl') as xl:
-        rows = []
-        for s in inp.staff:
-            row = {'組別': s['group'], '姓名': s['name'], '屬性': s['attr'],
-                   '上月最後班': s['prev'], '月底連上天數': s['prev_streak']}
-            for d in range(1, inp.num_days + 1):
-                row[str(d)] = inp.requests.get(s['name'], {}).get(d, '')
-            rows.append(row)
-        pd.DataFrame(rows).to_excel(xl, sheet_name='預班表', index=False)
-
-        pd.DataFrame([{
-            '組別': s['group'], '姓名': s['name'],
-            '可當Leader': '是' if s['leader'] else '',
-            '資深(N2+)': '是' if s['senior'] else '',
-            '最多連上(天)': s['max_w'], '最多連休(天)': s['max_o'],
-        } for s in inp.staff]).to_excel(xl, sheet_name='人員設定', index=False)
-
-        dem_rows = []
-        for (g, t), v in inp.demand.items():
-            row = {'組別': g, '日型': t}
-            row.update({s: v.get(s, 0) for s in ['D', 'E', 'N', '4-8', '8-12', '12-8', '1-8']})
-            dem_rows.append(row)
-        pd.DataFrame(dem_rows).to_excel(xl, sheet_name='人力需求', index=False)
-
-        pd.DataFrame([
-            {'項目': '年份', '值': inp.year}, {'項目': '月份', '值': inp.month},
-            {'項目': '國定假日(逗號分隔日期)', '值': ','.join(map(str, sorted(inp.holidays)))},
-            {'項目': '求解秒數', '值': inp.rules['solve_seconds']},
-            {'項目': '連續大夜上限', '值': inp.rules['max_consecutive_night']},
-            {'項目': '包班至少天數', '值': inp.rules['fixed_min_days']},
-            {'項目': '資深覆蓋', '值': '兩組合併'},
-        ]).to_excel(xl, sheet_name='規則設定', index=False)
-
-        pd.DataFrame([{'姓名': n, '上月4-8': v.get('prev_48', 0),
-                       '上月假日上班': v.get('prev_weekend_work', 0),
-                       '上月L': v.get('prev_l', 0)}
-                      for n, v in inp.ledger.items()]).to_excel(
-            xl, sheet_name='公平帳本', index=False)
-
-        pd.DataFrame(inp.training or [{'姓名': '', '訓練班別': 'N', '天數': 2, '連續': '是'}]
-                     ).to_excel(xl, sheet_name='訓練設定', index=False)
-
-        pd.DataFrame({'說明': [
-            '預班表可填: Off① Off② Off ACLS 上課 D E N 4-8 8-12 12-8 1-8 M 公 L 支-D 支-E 支-N 勿D 勿E 勿N D/E E/4-8',
-            '支-D/支-E/支-N 僅中央指派時手動填，系統不會自動排。',
-            '血腫與安寧分開排，只有 L 共用。',
-            '訓練設定: 填姓名/訓練班別/天數/連續，系統排連續區塊並配同組資深，訓練日該組4-8折抵。',
-        ]}).to_excel(xl, sheet_name='說明', index=False)
-    return out.getvalue()
-
-
-def _truthy(v):
-    return str(v).strip().lower() in ('是', 'true', '1', 'y', 'yes', '✓', 'v')
-
-
-def parse_workbook(file_bytes, fallback_year=None, fallback_month=None) -> RosterInput:
-    sheets = pd.read_excel(io.BytesIO(file_bytes), sheet_name=None, dtype=str)
-    sheets = {k: v.fillna('') for k, v in sheets.items()}
-
-    year, month, holidays = fallback_year, fallback_month, []
-    rules_extra = {}
-    if '規則設定' in sheets:
-        for _, r in sheets['規則設定'].iterrows():
-            k, v = str(r.iloc[0]).strip(), str(r.iloc[1]).strip()
-            if k == '年份' and v:
-                year = int(float(v))
-            elif k == '月份' and v:
-                month = int(float(v))
-            elif '國定假日' in k and v:
-                holidays = [int(float(x)) for x in v.replace('，', ',').split(',') if x.strip()]
-            elif k == '資深覆蓋' and v:
-                rules_extra[k] = 'group' if '各組' in v else 'combined'
-            elif k in ('求解秒數', '連續大夜上限', '包班至少天數') and v:
-                rules_extra[k] = int(float(v))
-    if not year or not month:
-        raise ValueError('規則設定缺少年份/月份')
-
-    inp = RosterInput(year, month, holidays)
-    if '求解秒數' in rules_extra:
-        inp.rules['solve_seconds'] = rules_extra['求解秒數']
-    if '連續大夜上限' in rules_extra:
-        inp.rules['max_consecutive_night'] = rules_extra['連續大夜上限']
-    if '包班至少天數' in rules_extra:
-        inp.rules['fixed_min_days'] = rules_extra['包班至少天數']
-    if '資深覆蓋' in rules_extra:
-        inp.rules['senior_scope'] = rules_extra['資深覆蓋']
-
-    settings = {}
-    if '人員設定' in sheets:
-        for _, r in sheets['人員設定'].iterrows():
-            name = str(r.get('姓名', '')).strip()
-            if name:
-                settings[name] = r
-
-    if '預班表' not in sheets:
-        raise ValueError('缺少「預班表」工作表')
-    df = sheets['預班表']
-    df.columns = [str(c).strip() for c in df.columns]
-    for _, r in df.iterrows():
-        name = str(r.get('姓名', '')).strip()
-        if not name or name in ('日期', '星期') or '總計' in name or '小計' in name:
-            continue
-        group = str(r.get('組別', '')).strip()
-        if not group:
-            group = name.split('-')[0] if '-' in name else '血腫'
-        if '護理長' in group or '護理長' in name:
-            group = '護理長'
-        elif '安寧' in group:
-            group = '安寧'
-        elif '血腫' in group:
-            group = '血腫'
-        srow = settings.get(name)
-        prev = normalize_cell(r.get('上月最後班', 'Off')) or 'Off'
-        if prev in REST_LABELS:
-            prev = 'Off'
-        try:
-            streak = int(float(r.get('月底連上天數', 0) or 0))
-        except ValueError:
-            streak = 0
-        inp.staff.append({
-            'group': group, 'name': name,
-            'leader': _truthy(srow.get('可當Leader', '')) if srow is not None else False,
-            'senior': _truthy(srow.get('資深(N2+)', '')) if srow is not None else False,
-            'attr': normalize_attr(r.get('屬性', '')),
-            'max_w': int(float(srow.get('最多連上(天)', 5) or 5)) if srow is not None else 5,
-            'max_o': int(float(srow.get('最多連休(天)', 4) or 4)) if srow is not None else 4,
-            'prev': prev, 'prev_streak': streak,
-        })
-        req = {}
-        for d in range(1, inp.num_days + 1):
-            raw = r.get(str(d), r.get(f'{month}/{d}', ''))
-            code = normalize_cell(raw)
-            if not code:
-                continue
-            if code in SHIFTS or code in REST_LABELS or code in ('勿D', '勿E', '勿N', 'D/E', 'E/4-8'):
-                req[d] = code
-            else:
-                inp.unknown_cells.append(f'{name} {d}日: {raw}')
-        inp.requests[name] = req
-        inp.ledger[name] = {'prev_48': 0, 'prev_weekend_work': 0, 'prev_l': 0}
-
-    if '人力需求' in sheets:
-        for _, r in sheets['人力需求'].iterrows():
-            g, t = str(r.get('組別', '')).strip(), str(r.get('日型', '')).strip()
-            if (g, t) in inp.demand:
-                for s in ['D', 'E', 'N', '4-8', '8-12', '12-8', '1-8']:
-                    if s in r and str(r[s]).strip():
-                        inp.demand[(g, t)][s] = int(float(r[s]))
-
-    if '公平帳本' in sheets:
-        for _, r in sheets['公平帳本'].iterrows():
-            name = str(r.get('姓名', '')).strip()
-            if name in inp.ledger:
-                inp.ledger[name] = {
-                    'prev_48': int(float(r.get('上月4-8', 0) or 0)),
-                    'prev_weekend_work': int(float(r.get('上月假日上班', 0) or 0)),
-                    'prev_l': int(float(r.get('上月L', 0) or 0)),
-                }
-
-    if '訓練設定' in sheets:
-        for _, r in sheets['訓練設定'].iterrows():
-            name = str(r.get('姓名', r.get('name', ''))).strip()
-            if name:
-                inp.training.append({
-                    'name': name,
-                    'shift': normalize_cell(r.get('訓練班別', r.get('shift', 'N'))) or 'N',
-                    'days': int(float(r.get('天數', r.get('days', 2)) or 2)),
-                    'consecutive': _truthy(r.get('連續', r.get('consecutive', '是'))),
-                })
-    return inp
-
-
-# ---------------------------------------------------------------- Solver
-def solve(inp: RosterInput):
-    W = inp.rules['weights']
-    nd = inp.num_days
-    active = inp.active
-    names = [s['name'] for s in active]
-    by_name = {s['name']: s for s in inp.staff}
-    groups = defaultdict(list)
-    for s in active:
-        groups[s['group']].append(s['name'])
-
-    m = cp_model.CpModel()
-    x = {}
-    for n in names:
-        for d in range(1, nd + 1):
-            for s in SHIFTS:
-                x[n, d, s] = m.NewBoolVar(f'x_{n}_{d}_{s}')
-            m.Add(sum(x[n, d, s] for s in SHIFTS) == 1)
-
-    def cat_vars(n, d, cat):
-        return [x[n, d, s] for s in SHIFTS if CAT.get(s) == cat]
-
-    penalties = []          # (expr, weight)
-    wish_misses = []        # (name, day, code, var)
-    shortfalls = []         # (group, day, shift, var)
-    surpluses = []
-
-    # ---- 個人約束
-    for s in active:
-        n, attr = s['name'], s['attr']
-        req = inp.requests.get(n, {})
-        for d in range(1, nd + 1):
-            code = req.get(d)
-            # 屬性邊界（手動指定可覆蓋當日）
-            allowed = allowed_categories(attr, d, nd)
-            for sh in SHIFTS:
-                if sh == 'Off':
-                    continue
-                if CAT[sh] not in allowed and code != sh:
-                    m.Add(x[n, d, sh] == 0)
-            # 4-8 資格
-            if not can_48(attr) and code != '4-8':
-                m.Add(x[n, d, '4-8'] == 0)
-            # 手動專屬班別：M/公/支班/L 僅手動填才可排
-            for sh in ('M', '公', '支-D', '支-E', '支-N'):
-                if code != sh:
-                    m.Add(x[n, d, sh] == 0)
-            if code != 'L' and not s['leader']:
-                m.Add(x[n, d, 'L'] == 0)
-            # 勿 / either-or 為硬邊界
-            if code in ('勿D', '勿E', '勿N'):
-                banned = code[1]
-                m.Add(sum(cat_vars(n, d, banned)) == 0)
-            elif code == 'D/E':
-                m.Add(sum(cat_vars(n, d, 'D') + cat_vars(n, d, 'E')) == 1)
-                m.Add(x[n, d, 'L'] == 0)
-            elif code == 'E/4-8':
-                m.Add(x[n, d, 'E'] + x[n, d, '4-8'] == 1)
-            elif code in REST_LABELS:
-                miss = m.NewBoolVar(f'miss_{n}_{d}')
-                m.Add(x[n, d, 'Off'] + miss >= 1)
-                penalties.append((miss, WISH_WEIGHT[code]))
-                wish_misses.append((n, d, code, miss))
-            elif code in SHIFTS and code != 'Off':
-                miss = m.NewBoolVar(f'miss_{n}_{d}')
-                m.Add(x[n, d, code] + miss >= 1)
-                penalties.append((miss, 5000))
-                wish_misses.append((n, d, code, miss))
-
-        # 跨月 + 時差硬規則
-        prev_cat = CAT.get(s['prev'])
-        if prev_cat in ('N', 'E'):
-            m.Add(sum(cat_vars(n, 1, 'D')) == 0)
-        if prev_cat == 'D':
-            m.Add(sum(cat_vars(n, 1, 'N')) == 0)
-        for d in range(1, nd):
-            for prev_c, next_c in (('N', 'D'), ('E', 'D'), ('D', 'N')):
-                m.Add(sum(cat_vars(n, d, prev_c)) + sum(cat_vars(n, d + 1, next_c)) <= 1)
-            # N 接 E 軟罰分
-            pen = m.NewBoolVar(f'n2e_{n}_{d}')
-            m.Add(pen >= sum(cat_vars(n, d, 'N')) + sum(cat_vars(n, d + 1, 'E')) - 1)
-            penalties.append((pen, W['n_to_e']))
-            # 大類跳換
-            for c1 in 'DEN':
-                for c2 in 'DEN':
-                    if c1 != c2:
-                        ch = m.NewBoolVar(f'ch_{n}_{d}_{c1}{c2}')
-                        m.Add(ch >= sum(cat_vars(n, d, c1)) + sum(cat_vars(n, d + 1, c2)) - 1)
-                        penalties.append((ch, W['category_change']))
-
-        # 連續大夜上限
-        cap = inp.rules['max_consecutive_night']
-        for d in range(1, nd - cap + 1):
-            m.Add(sum(x[n, d + k, 'N'] + x[n, d + k, '支-N'] for k in range(cap + 1)) <= cap)
-
-        # 連上 / 連休（含跨月連上）
-        max_w, max_o = s['max_w'], s['max_o']
-        for d in range(1, nd - max_w + 1):
-            m.Add(sum(x[n, d + k, 'Off'] for k in range(max_w + 1)) >= 1)
-        if s['prev_streak']:
-            window = max(1, min(nd, max_w - s['prev_streak'] + 1))
-            m.Add(sum(x[n, k, 'Off'] for k in range(1, window + 1)) >= 1)
-        for d in range(1, nd - max_o + 1):
-            m.Add(sum(x[n, d + k, 'Off'] for k in range(max_o + 1)) <= max_o)
-        # 連上軟上限（max_w-1）罰分
-        soft = max(1, max_w - 1)
-        for d in range(1, nd - soft + 1):
-            pen = m.NewBoolVar(f'streak_{n}_{d}')
-            m.AddBoolOr([x[n, d + k, 'Off'] for k in range(soft + 1)] + [pen])
-            penalties.append((pen, W['streak']))
-
-        # 單日休假罰分
-        work = []
-        prev_work = 0 if s['prev'] in ('Off', '') else 1
-        work.append(prev_work)
-        for d in range(1, nd + 1):
-            w = m.NewBoolVar(f'w_{n}_{d}')
-            m.Add(w + x[n, d, 'Off'] == 1)
-            work.append(w)
-        work.append(work[-1])
-        for d in range(1, nd + 1):
-            iso = m.NewBoolVar(f'iso_{n}_{d}')
-            m.Add(iso >= work[d - 1] - work[d] + work[d + 1] - 1)
-            penalties.append((iso, W['fragmentation']))
-
-        # 包班至少天數（以大類計）
-        fixed_cat = None
-        if '固定白' in attr or '新人' in attr:
-            fixed_cat = 'D'
-        elif '固定小' in attr:
-            fixed_cat = 'E'
-        elif '固定大' in attr:
-            fixed_cat = 'N'
-        if fixed_cat:
-            m.Add(sum(sum(cat_vars(n, d, fixed_cat)) for d in range(1, nd + 1))
-                  >= min(inp.rules['fixed_min_days'], nd))
-        if '前D後E' in attr:
-            mid = nd // 2
-            m.Add(sum(sum(cat_vars(n, d, 'D')) for d in range(1, mid + 1))
-                  + sum(sum(cat_vars(n, d, 'E')) for d in range(mid + 1, nd + 1))
-                  >= min(inp.rules['fixed_min_days'], nd))
-
-    # ---- 訓練：連續區塊 + 同組資深同班別 + 折抵 4-8
-    training_day = {}   # (group, day) -> BoolVar 是否訓練日
-    for t in inp.training:
-        n, sh, days = t['name'], t['shift'], t['days']
-        if n not in names or days <= 0:
-            continue
-        group = by_name[n]['group']
-        seniors = [s['name'] for s in active if s['group'] == group and s['senior'] and s['name'] != n]
-        on = {d: x[n, d, sh] for d in range(1, nd + 1)}
-        m.Add(sum(on.values()) >= days)
-        if t.get('consecutive') and days > 1:
-            starts = []
-            for d in range(1, nd - days + 2):
-                v = m.NewBoolVar(f'train_{n}_{d}')
-                m.AddBoolAnd([on[d + k] for k in range(days)]).OnlyEnforceIf(v)
-                starts.append(v)
-            m.Add(sum(starts) >= 1)
-        for d in range(1, nd + 1):
-            if seniors:
-                m.Add(sum(x[sn, d, sh] for sn in seniors) >= on[d])
-            key = (group, d)
-            if key not in training_day:
-                training_day[key] = on[d]
-            else:
-                both = m.NewBoolVar(f'td_{group}_{d}')
-                m.AddMaxEquality(both, [training_day[key], on[d]])
-                training_day[key] = both
-
-    # ---- 每日人力（兩組分開）+ 資深覆蓋（各組各大類）+ L 共用
-    hn = inp.hn
-    hn_req = inp.requests.get(hn['name'], {}) if hn else {}
-    hn_assist = {}  # 阿長預設空著，L 排不出才協助
-    leaders = [s['name'] for s in active if s['leader']]
-    for d in range(1, nd + 1):
-        dtype = day_type(inp.year, inp.month, d, inp.holidays)
-        is_weekday = calendar.weekday(inp.year, inp.month, d) < 5 and d not in inp.holidays
-        for group, members in groups.items():
-            demand = inp.demand.get((group, dtype), {})
-            for sh, need in demand.items():
-                if sh not in IDX:
-                    continue
-                target = need
-                # 訓練日折抵 4-8；訓練班別需求 +1（訓練者額外）
-                expr = sum(x[n, d, sh] for n in members)
-                sf = m.NewIntVar(0, 30, f'sf_{group}_{d}_{sh}')
-                surp = m.NewIntVar(0, 30, f'surp_{group}_{d}_{sh}')
-                td = training_day.get((group, d))
-                if sh == '4-8' and td is not None and need > 0:
-                    # target = need * (1 - td)
-                    m.Add(expr + sf - surp == need - need * td)
-                else:
-                    extra = sum(x[t['name'], d, sh] for t in inp.training
-                                if t['name'] in members and t['shift'] == sh)
-                    m.Add(expr + sf - surp == target + extra)
-                shortfalls.append((group, d, sh, sf))
-                surpluses.append(surp)
-                penalties.append((sf, W['shortfall']))
-                penalties.append((surp, W['surplus']))
-            # 資深覆蓋（預設兩組合併，沿用 v6.7；rules senior_scope=group 改各組）
-            if inp.rules.get('senior_scope') == 'group':
-                for cat in 'DEN':
-                    seniors = [s['name'] for s in active if s['group'] == group and s['senior']]
-                    sf = m.NewIntVar(0, 10, f'snr_{group}_{d}_{cat}')
-                    m.Add(sum(sum(cat_vars(n, d, cat)) for n in seniors) + sf >= 1)
-                    penalties.append((sf, W['senior']))
-        if inp.rules.get('senior_scope') != 'group':
-            for cat in 'DEN':
-                seniors = [s['name'] for s in active if s['senior']]
-                sf = m.NewIntVar(0, 10, f'snr_all_{d}_{cat}')
-                hn_cat = 1 if CAT.get(hn_req.get(d, '')) == cat else 0
-                m.Add(sum(sum(cat_vars(n, d, cat)) for n in seniors) + sf >= 1 - hn_cat)
-                penalties.append((sf, W['senior']))
-        # L：平日阿長 Off/M 時強制 1 名 Leader；阿長 L 時不重複；留白盡量排
-        hn_code = hn_req.get(d, '')
-        manual_l = sum(1 for n in names if inp.requests.get(n, {}).get(d) == 'L')
-        if is_weekday:
-            if hn_code in ('Off', 'Off1', 'Off2', 'M', 'ACLS', '上課'):
-                m.Add(sum(x[n, d, 'L'] for n in names) <= max(1, manual_l))
-                m.Add(sum(x[n, d, 'L'] for n in leaders) >= 1)
-            elif hn_code == 'L':
-                m.Add(sum(x[n, d, 'L'] for n in names) == manual_l)
-            else:
-                # 阿長空著 = 備援：先排同仁 Leader，真的排不出才請阿長協助 L
-                m.Add(sum(x[n, d, 'L'] for n in names) <= max(1, manual_l))
-                assist = m.NewBoolVar(f'hn_assist_{d}')
-                hn_assist[d] = assist
-                sf = m.NewIntVar(0, 1, f'sfL_{d}')
-                m.Add(sum(x[n, d, 'L'] for n in leaders) + assist + sf >= 1)
-                penalties.append((assist, 190000))
-                penalties.append((sf, W['leader_missing']))
-        else:
-            for n in names:
-                if inp.requests.get(n, {}).get(d) != 'L':
-                    m.Add(x[n, d, 'L'] == 0)
-
-    # ---- 公平：休假總量 / 假日休 / 4-8（組內合格者）/ L
-    req_off = inp.required_off()
-    off_counts = {}
-    for n in names:
-        preset = sum(1 for c in inp.requests.get(n, {}).values() if c in REST_LABELS)
-        offs = sum(x[n, d, 'Off'] for d in range(1, nd + 1))
-        off_counts[n] = offs
-        m.Add(offs >= max(req_off, min(preset, nd)))
-        m.Add(offs <= max(req_off + 2, preset))
-        dev = m.NewIntVar(0, 31, f'offdev_{n}')
-        m.AddAbsEquality(dev, offs - req_off)
-        penalties.append((dev, W['off_dev']))
-    max_off = m.NewIntVar(0, 31, 'max_off')
-    min_off = m.NewIntVar(0, 31, 'min_off')
-    for n in names:
-        m.Add(max_off >= off_counts[n])
-        m.Add(min_off <= off_counts[n])
-    excess = m.NewIntVar(0, 31, 'excess_gap')
-    m.Add(excess >= (max_off - min_off) - inp.rules['allowed_off_gap'])
-    penalties.append((excess, W['off_gap']))
-
-    weekend_days = [d for d in range(1, nd + 1)
-                    if calendar.weekday(inp.year, inp.month, d) >= 5 or d in inp.holidays]
-    target_wk_off = max(0, round(len(weekend_days) * req_off / nd))
-    for n in names:
-        wk_off = sum(x[n, d, 'Off'] for d in weekend_days)
-        dev = m.NewIntVar(0, 31, f'wkdev_{n}')
-        m.AddAbsEquality(dev, wk_off + inp.ledger.get(n, {}).get('prev_weekend_work', 0) // 3
-                         - target_wk_off)
-        penalties.append((dev, W['weekend_dev']))
-
-    for group, members in groups.items():
-        eligible = [n for n in members if can_48(by_name[n]['attr'])]
-        if not eligible:
-            continue
-        total_48 = sum(inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})
-                       .get('4-8', 0) for d in range(1, nd + 1))
-        target = round(total_48 / len(eligible))
-        for n in eligible:
-            cnt = sum(x[n, d, '4-8'] for d in range(1, nd + 1))
-            dev = m.NewIntVar(0, 31, f'dev48_{n}')
-            m.AddAbsEquality(dev, cnt + inp.ledger.get(n, {}).get('prev_48', 0) - target)
-            penalties.append((dev, W['dev_48']))
-
-    if leaders:
-        l_total = sum(1 for d in range(1, nd + 1)
-                      if calendar.weekday(inp.year, inp.month, d) < 5 and d not in inp.holidays)
-        target_l = round(l_total / len(leaders))
-        for n in leaders:
-            cnt = sum(x[n, d, 'L'] for d in range(1, nd + 1))
-            dev = m.NewIntVar(0, 31, f'devL_{n}')
-            m.AddAbsEquality(dev, cnt + inp.ledger.get(n, {}).get('prev_l', 0) - target_l)
-            penalties.append((dev, W['l_dev']))
-
-    m.Minimize(sum(expr * w for expr, w in penalties))
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = float(inp.rules['solve_seconds'])
-    solver.parameters.num_search_workers = 8
-    status = solver.Solve(m)
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return {'status': str(status), 'roster': None}
-
-    roster = {}
-    for s in inp.staff:
-        n = s['name']
-        if s['group'] == '護理長':
-            roster[n] = [('L' if d in hn_assist and solver.Value(hn_assist[d])
-                          else hn_req.get(d, 'Off') if hn_req.get(d) in SHIFTS else 'Off')
-                         for d in range(1, nd + 1)]
-        else:
-            roster[n] = [next(sh for sh in SHIFTS if solver.Value(x[n, d, sh]))
-                         for d in range(1, nd + 1)]
-            # 還原休假標籤
-            for d, code in inp.requests.get(n, {}).items():
-                if code in ('ACLS', '上課') and roster[n][d - 1] == 'Off':
-                    roster[n][d - 1] = code
-    unmet = [(n, d, code) for n, d, code, var in wish_misses if solver.Value(var)]
-    short = [(g, d, sh, solver.Value(v)) for g, d, sh, v in shortfalls if solver.Value(v)]
-    return {'status': 'OPTIMAL' if status == cp_model.OPTIMAL else 'FEASIBLE',
-            'roster': roster, 'unmet': unmet, 'shortfalls': short,
-            'objective': solver.ObjectiveValue(),
-            'hn_assist': [d for d, v in hn_assist.items() if solver.Value(v)]}
-
-
-# ---------------------------------------------------------------- 驗證 / 輸出
-def validate(inp: RosterInput, roster):
-    """獨立檢查（不看目標函數），回傳問題清單。"""
-    problems = []
-    nd = inp.num_days
-    by_name = {s['name']: s for s in inp.staff}
-    for s in inp.active:
-        n = s['name']; row = roster[n]
-        prev_cat = CAT.get(s['prev'])
-        cats = [CAT.get(c) for c in row]
-        if prev_cat in ('N', 'E') and cats[0] == 'D':
-            problems.append(f'{n} 跨月 {s["prev"]} 接早班')
-        if prev_cat == 'D' and cats[0] == 'N':
-            problems.append(f'{n} 跨月早班接大夜')
-        for d in range(nd - 1):
-            if (cats[d], cats[d + 1]) in (('N', 'D'), ('E', 'D'), ('D', 'N')):
-                problems.append(f'{n} {d+1}日{row[d]} 接 {d+2}日{row[d+1]} 時差違規')
-        streak = s['prev_streak']
-        for d, c in enumerate(row, 1):
-            streak = 0 if c in REST_LABELS or c == 'Off' else streak + 1
-            if streak > s['max_w']:
-                problems.append(f'{n} {d}日連上 {streak} 天超上限')
-            if c == '4-8' and not can_48(s['attr']):
-                problems.append(f'{n} {d}日 4-8 但屬性 {s["attr"]} 不可上')
-            if c in ('支-D', '支-E', '支-N') and inp.requests.get(n, {}).get(d) != c:
-                problems.append(f'{n} {d}日 {c} 非手動指派')
-    for d in range(1, nd + 1):
-        dtype = day_type(inp.year, inp.month, d, inp.holidays)
-        for group in ('血腫', '安寧'):
-            members = [s['name'] for s in inp.active if s['group'] == group]
-            demand = inp.demand.get((group, dtype), {})
-            counts = Counter(roster[n][d - 1] for n in members)
-            for sh, need in demand.items():
-                if sh == '4-8' and any(
-                        by_name[t['name']]['group'] == group
-                        and roster[t['name']][d - 1] == t['shift']
-                        for t in inp.training if t['name'] in roster):
-                    continue  # 訓練日 4-8 折抵
-                if counts.get(sh, 0) < need:
-                    problems.append(f'{d}日 {group} {sh} 缺 {need - counts.get(sh, 0)} 人')
-            if inp.rules.get('senior_scope') == 'group':
-                for cat in 'DEN':
-                    if not any(by_name[n]['senior'] and CAT.get(roster[n][d - 1]) == cat
-                               for n in members):
-                        problems.append(f'{d}日 {group} {cat} 類無資深')
-    if inp.rules.get('senior_scope') != 'group':
-        for d in range(1, nd + 1):
-            for cat in 'DEN':
-                if not any(s['senior'] and CAT.get(roster[s['name']][d - 1]) == cat
-                           for s in inp.active):
-                    problems.append(f'{d}日 {cat} 類無資深（兩組合併）')
-    return problems
-
-
-def fairness_table(inp: RosterInput, roster):
-    rows = []
-    weekend = [d for d in range(1, inp.num_days + 1)
-               if calendar.weekday(inp.year, inp.month, d) >= 5 or d in inp.holidays]
-    for s in inp.staff:
-        n = s['name']; row = roster[n]
-        cnt = Counter(row)
-        longest = cur = 0
-        for c in row:
-            cur = 0 if c in REST_LABELS or c == 'Off' else cur + 1
-            longest = max(longest, cur)
-        req = inp.requests.get(n, {})
-        wish_total = sum(1 for c in req.values() if c in REST_LABELS)
-        wish_hit = sum(1 for d, c in req.items()
-                       if c in REST_LABELS and row[d - 1] in REST_LABELS | {'Off'})
-        rows.append({
-            '組別': s['group'], '姓名': n, '屬性': s['attr'],
-            '休假': sum(cnt.get(c, 0) for c in REST_LABELS | {'Off'}),
-            '假日休': sum(1 for d in weekend if row[d - 1] in REST_LABELS | {'Off'}),
-            'D/8-12': cnt.get('D', 0) + cnt.get('8-12', 0),
-            'L': cnt.get('L', 0),
-            'E': cnt.get('E', 0), '4-8': cnt.get('4-8', 0),
-            '上月4-8': inp.ledger.get(n, {}).get('prev_48', 0),
-            'N': cnt.get('N', 0) + cnt.get('支-N', 0),
-            '最長連上': longest,
-            '預休實現': f'{wish_hit}/{wish_total}' if wish_total else '-',
-        })
-    return pd.DataFrame(rows)
-
-
-def export_workbook(inp: RosterInput, result) -> bytes:
-    roster = result['roster']
-    out = io.BytesIO()
-    with pd.ExcelWriter(out, engine='openpyxl') as xl:
-        rows = []
-        for s in inp.staff:
-            row = {'組別': s['group'], '姓名': s['name'], '屬性': s['attr']}
-            for d in range(1, inp.num_days + 1):
-                row[str(d)] = roster[s['name']][d - 1]
-            rows.append(row)
-        pd.DataFrame(rows).to_excel(xl, sheet_name='班表', index=False)
-        fairness_table(inp, roster).to_excel(xl, sheet_name='公平性檢查', index=False)
-        pd.DataFrame(
-            [{'姓名': n, '日期': d, '預班': c} for n, d, c in result.get('unmet', [])]
-            or [{'姓名': '', '日期': '', '預班': '全部實現'}]
-        ).to_excel(xl, sheet_name='未實現預班', index=False)
-        weekend = [d for d in range(1, inp.num_days + 1)
-                   if calendar.weekday(inp.year, inp.month, d) >= 5 or d in inp.holidays]
-        pd.DataFrame([{
-            '姓名': s['name'],
-            '上月4-8': roster[s['name']].count('4-8'),
-            '上月假日上班': sum(1 for d in weekend
-                               if roster[s['name']][d - 1] not in REST_LABELS | {'Off'}),
-            '上月L': roster[s['name']].count('L'),
-        } for s in inp.staff]).to_excel(xl, sheet_name='下月帳本', index=False)
-        pd.DataFrame({'說明': [
-            f"求解狀態: {result['status']}（FEASIBLE = 可行解，不保證最公平）",
-            '血腫/安寧分開排，僅 L 共用；支班僅手動指派。',
-            '阿長微調後可上傳回系統選「只檢查」驗證硬規則。',
-        ]}).to_excel(xl, sheet_name='說明', index=False)
-    return out.getvalue()
-
-
-# ================= 舊介面（保留） =================
 import streamlit as st
 import pandas as pd
 import calendar
@@ -838,7 +5,7 @@ from ortools.sat.python import cp_model
 import io, json, os
 from datetime import datetime
 
-st.set_page_config(page_title="護理排班系統 v6.9", layout="wide")
+st.set_page_config(page_title="護理排班系統 (嚴格邏輯版)", layout="wide")
 
 # --- 1. CSS 設計 ---
 st.markdown("""
@@ -850,7 +17,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-st.title("🏥 智慧護理排班系統 (6.9 公平版 + 動態阿長 L 班聯動)")
+st.title("🏥 智慧護理排班系統 (6.8 旗艦版 + 動態阿長 L 班聯動)")
 
 # --- 2. 預設名單 ---
 DEFAULT_HEME = ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁', '血腫-呂O岑', '血腫-洪O蔚']
@@ -860,10 +27,10 @@ DEFAULT_HN = '護理長-林O穎'
 def load_staff_data():
     data = {
         "heme": DEFAULT_HEME, "pall": DEFAULT_PALL, "hn": DEFAULT_HN,
-        "heme_leaders": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳'], 
-        "pall_leaders": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉'],
-        "heme_n2": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁'], 
-        "pall_n2": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉', '安寧-沈O叡', '安寧-許O禎', '安寧-吳O萍', '安寧-劉O君'],
+        "heme_leaders": ['血腫-蔡O樺', '血腫-吳O茹'], 
+        "pall_leaders": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁'],
+        "heme_n2": ['血腫-蔡O樺', '血腫-吳O茹'], 
+        "pall_n2": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁'],
         "staff_settings": {} 
     }
     if os.path.exists('staff_v5.json'):
@@ -1094,11 +261,7 @@ with st.sidebar:
                             elif date_col_str in df_in.columns: val = str(row[date_col_str]).strip().upper()
                             
                             if val:
-                                if val in ['OFF①', 'OFF1', '休①']: val = 'Off1'
-                                elif val in ['OFF②', 'OFF2', '休②']: val = 'Off2'
-                                elif val == 'ACLS': val = 'ACLS'
-                                elif val in ['上課', '課程']: val = '上課'
-                                elif val in ['OFF', '休', '0', 'O', 'OF']: val = 'Off'
+                                if val in ['OFF', '休', '0', 'O', 'OF']: val = 'Off'
                                 elif val in ['48', '4-8']: val = '4-8'
                                 elif val in ['18', '1-8']: val = '1-8'  
                                 elif val in ['128', '12-8']: val = '12-8'
@@ -1114,7 +277,7 @@ with st.sidebar:
                                 elif val in ['勿N', '不N', '非N', '-N']: val = '勿N'
                                 elif val in ['勿D', '不D', '非D', '-D']: val = '勿D'
                                 elif val in ['勿E', '不E', '非E', '-E']: val = '勿E'
-                                if val in SHIFTS or val in ['D/E', 'E/4-8', '勿N', '勿D', '勿E', 'Off1', 'Off2', 'ACLS', '上課']:
+                                if val in SHIFTS or val in ['D/E', 'E/4-8', '勿N', '勿D', '勿E']:
                                     st.session_state.daily_shifts[name][d] = val
                     if not_found_names: st.error(f"🚨 警告！Excel 裡這些名字對不上：{', '.join(not_found_names)}")
                     else: st.success("✅ 匯入成功！")
@@ -1205,14 +368,11 @@ with st.sidebar:
     allow_iso_work = st.checkbox("🌟 允許單日上班 (增加排班彈性)", value=True)
 
     st.markdown("**🛡️ 隱藏防護網已啟動 (免設定)**")
-    st.info("✓ 阿長 Off/M 時強制必排 L\n\n✓ 資深覆蓋兩組合併 (D/E/N各至少1名N2+)\n\n✓ N接E軟性保護不硬擋、連續大夜上限4\n\n✓ D/8-12、E/4-8同類別\n\n✓ 4-8僅固定E與綜合班、組內平衡\n\n✓ Off①②優先權、未實現列清單\n\n✓ 血腫安寧分開、支班僅手動指派")
+    st.info("✓ 阿長 Off/M 時強制必排 L\n\n✓ 班班有資深 (每班N2+至少1名)\n\n✓ 三班不亂跳 (不接索命班)\n\n✓ 避免單日休假 (護肝機制)\n\n✓ 包班15天鐵血保障")
     
     st.write("---")
     st.write("🐣 **新人防撞班與訓練設定**")
-    newbie_list = st.multiselect("選擇訓練人員 (連續訓練 + 跟資深同班 + 訓練日折抵 4-8)", active_staff)
-    train_shift = st.selectbox("訓練班別", ['N', 'E'], index=0)
-    train_days = st.number_input("訓練天數", 1, 7, 2)
-    train_consecutive = st.checkbox("訓練連續天數", value=True)
+    newbie_list = st.multiselect("選擇訓練中的新人 (防撞班 + 訓練當日自動折抵 4-8)", active_staff)
 
 # --- 5. 人員卡片 ---
 def render_staff_card(name, year, month, is_hn=False):
@@ -1267,79 +427,543 @@ with tab_pall:
 
 with tab_run:
     if st.button("🚀 啟動排班", type="primary", use_container_width=True):
-        with st.spinner("v6.9 運算中... (公平權重 + 連續訓練 + 帳本平衡)"):
-            inp = RosterInput(int(year), int(month), list(holiday_dates))
-            inp.rules['allowed_off_gap'] = int(allowed_off_gap)
-            inp.rules['weights']['dev_48'] = max(100, int(balance_48_weight))
-            for group, members in [('血腫', heme_staff), ('安寧', pall_staff), ('護理長', [hn_name])]:
-                for n in members:
-                    p_set = staff_settings.get(n, {})
-                    inp.staff.append({
-                        'group': group, 'name': n,
-                        'leader': n in heme_leaders or n in pall_leaders or group == '護理長',
-                        'senior': n in heme_n2 or n in pall_n2 or group == '護理長',
-                        'attr': st.session_state.fixed.get(n, "無 (三班混合)"),
-                        'max_w': int(p_set.get('max_w', 5)), 'max_o': int(p_set.get('max_o', 4)),
-                        'prev': st.session_state.prev_status.get(n, {}).get('shift', 'Off'),
-                        'prev_streak': int(st.session_state.prev_streak.get(n, 0)),
-                    })
-                    inp.requests[n] = dict(st.session_state.daily_shifts.get(n, {}))
-                    inp.ledger[n] = {'prev_48': 0, 'prev_weekend_work': 0, 'prev_l': 0}
-            # 每日人力（沿用左側控制台設定，含安寧分段）
-            inp.demand_by_day = {}
-            for d in range(1, num_days + 1):
-                wd = calendar.weekday(int(year), int(month), d)
-                hol = d in holiday_dates
-                if wd < 5 and not hol:
-                    h = {'D': h_wd_d, 'E': h_wd_e, 'N': h_wd_n, '4-8': h_wd_48}
-                elif wd == 5 and not hol:
-                    h = {'D': h_sa_d, 'E': h_sa_e, 'N': h_sa_n, '8-12': h_sa_812}
-                else:
-                    h = {'D': h_su_d, 'E': h_su_e, 'N': h_su_n}
-                if wd < 5 and not hol:
-                    if wd == 4:
-                        p = {'D': p_f_d, 'E': p_f_e, 'N': p_f_n, '4-8': p_f_48, '12-8': p_f_128}
-                    elif p_split_enable:
-                        if d < p_split_day:
-                            p = {'D': p_mth_d_1, 'E': p_mth_e_1, 'N': p_mth_n_1, '4-8': p_mth_48_1, '12-8': p_mth_128_1}
-                        else:
-                            p = {'D': p_mth_d_2, 'E': p_mth_e_2, 'N': p_mth_n_2, '4-8': p_mth_48_2, '12-8': p_mth_128_2}
+        with st.spinner("神經網路運算中... (啟動動態 L 班聯動與極簡演算)"):
+            
+            shift_consistency_weight = 500  
+            anti_frag_weight = 200          
+            senior_per_shift_weight = 50000 
+            min_bonus_days = 15
+
+            model = cp_model.CpModel()
+            work = {}
+            first_wd, num_days = calendar.monthrange(year, month)
+            for n in active_staff:
+                for d in range(1, num_days+1):
+                    for s in range(len(SHIFTS)):
+                        work[(n,d,s)] = model.NewBoolVar(f'w_{n}_{d}_{s}')
+                    model.Add(sum(work[(n,d,s)] for s in range(len(SHIFTS))) == 1)
+
+            fragmentation_penalties, shift_changes, streak_penalties = [], [], []
+
+            for n in active_staff:
+                user_shifts = st.session_state.daily_shifts.get(n, {})
+                f_type = st.session_state.fixed.get(n, "")
+                
+                p_set = staff_settings.get(n, {})
+                p_hard_max = p_set.get('max_w', 5)
+                p_max_off = p_set.get('max_o', 4)
+                p_soft_max = max(1, p_hard_max - 1) 
+
+                for d, s_val in user_shifts.items():
+                    if s_val in SHIFTS: model.Add(work[(n, d, SHIFTS.index(s_val))] == 1)
+                    elif s_val == 'D/E': model.Add(sum(work[(n, d, i)] for i in [1, 2, 4, 5]) == 1)
+                    elif s_val == 'E/4-8': model.Add(sum(work[(n, d, i)] for i in [2, 5]) == 1)
+                    elif s_val == '勿N': model.Add(sum(work[(n, d, i)] for i in [1, 2, 4, 5, 6, 7, 10, 11, 12]) == 1)
+                    elif s_val == '勿D': model.Add(sum(work[(n, d, i)] for i in [2, 3, 4, 5, 7, 12, 13]) == 1)
+                    elif s_val == '勿E': model.Add(sum(work[(n, d, i)] for i in [1, 3, 6, 10, 11, 13]) == 1)
+                
+                for d in range(1, num_days+1):
+                    manual_shift = user_shifts.get(d)
+                    if manual_shift != 'M': model.Add(work[(n, d, SHIFTS.index('M'))] == 0)
+                    if manual_shift != '公': model.Add(work[(n, d, SHIFTS.index('公'))] == 0)
+                    if manual_shift not in ['支-D', '支-E', '支-N']:
+                        model.Add(work[(n, d, SHIFTS.index('支-D'))] == 0)
+                        model.Add(work[(n, d, SHIFTS.index('支-E'))] == 0)
+                        model.Add(work[(n, d, SHIFTS.index('支-N'))] == 0)
+                    if n in heme_staff and manual_shift not in ['12-8', '1-8', 'D/E', 'E/4-8', '勿N', '勿D', '勿E']:
+                        model.Add(work[(n, d, SHIFTS.index('12-8'))] == 0)
+                        model.Add(work[(n, d, SHIFTS.index('1-8'))] == 0)
+                    if n in pall_staff and manual_shift != '8-12':
+                        model.Add(work[(n, d, SHIFTS.index('8-12'))] == 0)
+
+                last_shift = st.session_state.prev_status.get(n, {}).get('shift', 'Off')
+                if 1 not in user_shifts:
+                    if last_shift in ['E', '支-E']:
+                        for s in [1, 6, 8, 9, 10]: model.Add(work[(n, 1, s)] == 0)
+                    elif last_shift in ['D', 'L', '支-D']:
+                        model.Add(work[(n, 1, 3)] == 0) 
+                    elif last_shift in ['N', '支-N']: 
+                        for s in [1, 6, 8, 9, 10]: model.Add(work[(n, 1, s)] == 0)
+
+                if "白" in f_type and "新" not in f_type:
+                    for d in range(1, num_days+1): 
+                        if d not in user_shifts:
+                            for s_idx in [2, 3, 4, 5, 6, 7]: model.Add(work[(n,d,s_idx)]==0) 
+                elif "小" in f_type and "混合" not in f_type:
+                    for d in range(1, num_days+1): 
+                        if d not in user_shifts:
+                            for s_idx in [1, 3, 6, 8, 9, 10]: model.Add(work[(n,d,s_idx)]==0) 
+                elif "大" in f_type and "混合" not in f_type:
+                    for d in range(1, num_days+1): 
+                        if d not in user_shifts:
+                            for s_idx in [1, 2, 4, 5, 6, 7, 8, 9, 10]: model.Add(work[(n,d,s_idx)]==0) 
+                elif "新" in f_type:
+                    for d in range(1, num_days+1):
+                        if d not in user_shifts:
+                            for s_idx in [2, 3, 4, 5, 6, 7, 8, 9, 10]: model.Add(work[(n,d,s_idx)]==0)
+                elif "前D後E" in f_type:
+                    mid_day = num_days // 2 
+                    for d in range(1, num_days+1):
+                        if d not in user_shifts:
+                            if d <= mid_day:
+                                for s_idx in [2, 3, 4, 5, 7, 8, 9, 12, 13]: model.Add(work[(n,d,s_idx)]==0)
+                            else:
+                                for s_idx in [1, 3, 6, 8, 9, 10, 11, 13]: model.Add(work[(n,d,s_idx)]==0)
+                elif "混合 (D+E)" in f_type:
+                    for d in range(1, num_days+1):
+                        if d not in user_shifts: model.Add(work[(n,d,3)]==0); model.Add(work[(n,d,13)]==0)
+                elif "混合 (E+N)" in f_type:
+                    for d in range(1, num_days+1):
+                        if d not in user_shifts: model.Add(work[(n,d,1)]==0); model.Add(work[(n,d,10)]==0); model.Add(work[(n,d,11)]==0)
+                elif "混合 (D+N)" in f_type:
+                    for d in range(1, num_days+1):
+                        if d not in user_shifts: model.Add(work[(n,d,2)]==0); model.Add(work[(n,d,4)]==0); model.Add(work[(n,d,5)]==0); model.Add(work[(n,d,12)]==0)
+
+                for d in range(1, num_days):
+                    if d in user_shifts and (d+1) in user_shifts and user_shifts[d] not in ['D/E', 'E/4-8', '勿N', '勿D', '勿E'] and user_shifts[d+1] not in ['D/E', 'E/4-8', '勿N', '勿D', '勿E']: 
+                        continue 
+                    for day_shift in [1, 6, 8, 9, 10]: 
+                        model.Add(work[(n, d, 2)] + work[(n, d+1, day_shift)] <= 1)
+                        model.Add(work[(n, d, 12)] + work[(n, d+1, day_shift)] <= 1)
+                        model.Add(work[(n, d, 3)] + work[(n, d+1, day_shift)] <= 1)
+                        model.Add(work[(n, d, 13)] + work[(n, d+1, day_shift)] <= 1)
+                    for prev_shift in [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]:
+                        model.Add(work[(n, d, prev_shift)] + work[(n, d+1, 3)] <= 1)
+                        model.Add(work[(n, d, prev_shift)] + work[(n, d+1, 13)] <= 1)
+
+                for d in range(1, num_days):
+                    for s1 in range(1, len(SHIFTS)):
+                        for s2 in range(1, len(SHIFTS)):
+                            if s1 != s2 and not (s1 in [1, 10] and s2 in [1, 10]):
+                                change_var = model.NewBoolVar(f'sc_{n}_{d}_{s1}_{s2}')
+                                model.Add(change_var >= work[(n, d, s1)] + work[(n, d+1, s2)] - 1)
+                                shift_changes.append(change_var)
+
+                window_size = p_hard_max + 1
+                for d in range(1, num_days - window_size + 2):
+                    manual_violation = True
+                    for k in range(window_size):
+                        if (d+k) not in user_shifts or user_shifts[d+k] == 'Off':
+                            manual_violation = False
+                            break
+                    if not manual_violation:
+                        model.Add(sum(work[(n, d+k, 0)] for k in range(window_size)) >= 1)
+
+                prev_streak = st.session_state.prev_streak.get(n, 0)
+                if prev_streak > 0:
+                    limit = p_hard_max - prev_streak
+                    window_end = max(1, limit + 1) 
+                    window_end = min(window_end, num_days)
+                    manual_violation = True
+                    for k in range(1, window_end + 1):
+                        if user_shifts.get(k) == 'Off' or k not in user_shifts:
+                            manual_violation = False
+                            break
+                    if not manual_violation:
+                        model.Add(sum(work[(n, k, 0)] for k in range(1, window_end + 1)) >= 1)
+
+                off_window = p_max_off + 1
+                if off_window <= num_days:
+                    for d in range(1, num_days - off_window + 2):
+                        manual_off_count = sum(1 for k in range(off_window) if user_shifts.get(d+k) == 'Off')
+                        if manual_off_count < off_window: 
+                            model.Add(sum(work[(n, d+k, 0)] for k in range(off_window)) <= p_max_off)
+
+                if p_soft_max < p_hard_max:
+                    soft_window = p_soft_max + 1
+                    for d in range(1, num_days - soft_window + 2):
+                        pen = model.NewBoolVar(f'streak_pen_{n}_{d}')
+                        model.AddBoolOr([work[(n, d+k, 0)] for k in range(soft_window)] + [pen])
+                        streak_penalties.append(pen)
+                        
+                    if prev_streak > 0:
+                        k_days = p_soft_max - prev_streak + 1
+                        if 1 <= k_days <= num_days:
+                            pen = model.NewBoolVar(f'prev_streak_pen_{n}')
+                            model.AddBoolOr([work[(n, k, 0)] for k in range(1, k_days + 1)] + [pen])
+                            streak_penalties.append(pen)
+                        elif k_days <= 0:
+                            pen = model.NewBoolVar(f'prev_streak_pen_{n}')
+                            model.AddBoolOr([work[(n, 1, 0)], pen])
+                            streak_penalties.append(pen)
+
+                allowed_bonus = []
+                if "白" in f_type and "新" not in f_type: allowed_bonus = [1, 10, 11]
+                elif "固定小" in f_type: allowed_bonus = [2, 4, 5, 7, 12] 
+                elif "固定大" in f_type: allowed_bonus = [3, 13]
+                elif "新" in f_type: allowed_bonus = [1, 10, 11] 
+                elif "前D後E" in f_type: allowed_bonus = [1, 2, 4, 5, 7, 10, 11, 12]
+                
+                if allowed_bonus:
+                    max_possible = 0
+                    for d in range(1, num_days+1):
+                        s_v = user_shifts.get(d)
+                        if s_v is None or s_v in ['D/E', 'E/4-8', '勿N', '勿D', '勿E']:
+                            max_possible += 1
+                        elif s_v in SHIFTS and SHIFTS.index(s_v) in allowed_bonus:
+                            max_possible += 1
+                    target = min(min_bonus_days, max_possible)
+                    if target > 0: model.Add(sum(work[(n,d,s)] for d in range(1, num_days+1) for s in allowed_bonus) >= target)
+
+                W = []
+                W.append(0 if last_shift == 'Off' else 1) 
+                for d in range(1, num_days+1):
+                    w_d = model.NewBoolVar(f'W_{n}_{d}')
+                    model.Add(w_d == sum(work[(n, d, s)] for s in range(1, len(SHIFTS))))
+                    W.append(w_d)
+                
+                w_last = model.NewBoolVar(f'W_{n}_last')
+                model.Add(w_last == W[-1])
+                W.append(w_last)
+                
+                for d in range(1, num_days+1):
+                    iso_off = model.NewBoolVar(f'iso_off_{n}_{d}')
+                    model.Add(iso_off >= W[d-1] - W[d] + W[d+1] - 1)
+                    fragmentation_penalties.append(iso_off)
+                    if not allow_iso_work:
+                        iso_work = model.NewBoolVar(f'iso_work_{n}_{d}')
+                        model.Add(iso_work >= -W[d-1] + W[d] - W[d+1])
+                        fragmentation_penalties.append(iso_work)
+
+            max_48_var = model.NewIntVar(0, 31, 'max_48')
+            for n in active_staff:
+                n_48_count = sum(work[(n, d, 5)] for d in range(1, num_days+1))
+                model.Add(max_48_var >= n_48_count)
+
+            if newbie_list:
+                e_shifts = [2, 4, 5, 12]
+                n_shifts = [3, 13]
+                for d in range(1, num_days+1):
+                    model.Add(sum(work[(n, d, s_idx)] for n in newbie_list if n in active_staff for s_idx in e_shifts) <= 1)
+                    model.Add(sum(work[(n, d, s_idx)] for n in newbie_list if n in active_staff for s_idx in n_shifts) <= 1)
+
+            shortfall_vars = []
+            surplus_vars = [] 
+            
+            def get_dynamic_demands(staff_list, newbies_in_unit, day_d, b_d, b_e, b_n, b_48, b_128, b_812):
+                if not newbies_in_unit: return b_d, b_e, b_n, b_48, b_128, b_812
+                rookie_e_count = sum(work[(n, day_d, s)] for n in newbies_in_unit for s in [2, 12])
+                rookie_n_count = sum(work[(n, day_d, s)] for n in newbies_in_unit for s in [3, 13])
+                rookie_total = rookie_e_count + rookie_n_count
+                dyn_e = model.NewIntVar(0, 30, f'dyn_e_{id(staff_list)}_{day_d}')
+                model.Add(dyn_e == b_e + rookie_e_count)
+                dyn_n = model.NewIntVar(0, 30, f'dyn_n_{id(staff_list)}_{day_d}')
+                model.Add(dyn_n == b_n + rookie_n_count)
+                is_tr = model.NewBoolVar(f'is_tr_{id(staff_list)}_{day_d}')
+                model.Add(rookie_total > 0).OnlyEnforceIf(is_tr)
+                model.Add(rookie_total == 0).OnlyEnforceIf(is_tr.Not())
+                dyn_48 = model.NewIntVar(0, 30, f'dyn_48_{id(staff_list)}_{day_d}')
+                model.Add(dyn_48 == 0).OnlyEnforceIf(is_tr)
+                model.Add(dyn_48 == b_48).OnlyEnforceIf(is_tr.Not())
+                return b_d, dyn_e, dyn_n, dyn_48, b_128, b_812
+
+            def add_exact_demand(staff_list, day, shift_indices, target_count):
+                ub = max(30, target_count) if isinstance(target_count, int) else 30
+                sf = model.NewIntVar(0, ub, f'sf_{day}_{shift_indices}_{id(staff_list)}')
+                surp = model.NewIntVar(0, ub, f'surp_{day}_{shift_indices}_{id(staff_list)}')
+                model.Add(sum(work[(n, day, s)] for n in staff_list for s in shift_indices) + sf - surp == target_count)
+                shortfall_vars.append((day, sf))
+                surplus_vars.append((day, surp))
+
+            valid_leaders = list(set([n for n in heme_leaders if n in heme_staff] + [n for n in pall_leaders if n in pall_staff]))
+            valid_n2 = list(set([n for n in heme_n2 if n in heme_staff] + [n for n in pall_n2 if n in pall_staff]))
+            
+            leader_shortfalls = []
+            senior_shift_shortfalls = []
+            idx_D_group = [1, 6, 10, 11] # D, 8-12, L, 支-D
+            idx_E_group = [2, 4, 5, 7, 12] # E, 12-8, 4-8, 1-8, 支-E
+            idx_N_group = [3, 13] # N, 支-N
+
+            newbies_h = [n for n in newbie_list if n in heme_staff]
+            newbies_p = [n for n in newbie_list if n in pall_staff]
+
+            for d in range(1, num_days+1):
+                wd = (first_wd + d - 1) % 7 
+                is_holiday = (d in holiday_dates)
+                is_weekday = (wd < 5) 
+                
+                if wd < 5 and not is_holiday: base_h_d, base_h_e, base_h_n, base_h_48, base_h_128, base_h_812 = h_wd_d, h_wd_e, h_wd_n, h_wd_48, 0, 0
+                elif wd == 5 and not is_holiday: base_h_d, base_h_e, base_h_n, base_h_48, base_h_128, base_h_812 = h_sa_d, h_sa_e, h_sa_n, 0, 0, h_sa_812
+                else: base_h_d, base_h_e, base_h_n, base_h_48, base_h_128, base_h_812 = h_su_d, h_su_e, h_su_n, 0, 0, 0
+
+                manual_h_e = sum(1 for n in heme_staff if st.session_state.daily_shifts.get(n, {}).get(d) in ['E', '支-E'])
+                manual_h_n = sum(1 for n in heme_staff if st.session_state.daily_shifts.get(n, {}).get(d) in ['N', '支-N'])
+                if manual_h_e > base_h_e: base_h_e, base_h_48 = manual_h_e, 0
+                if manual_h_n > base_h_n: base_h_n, base_h_48 = manual_h_n, 0
+
+                h_d, h_e, h_n, h_48, h_128, h_812 = get_dynamic_demands(heme_staff, newbies_h, d, base_h_d, base_h_e, base_h_n, base_h_48, base_h_128, base_h_812)
+                if base_h_d > 0: add_exact_demand(heme_staff, d, [1], h_d)
+                add_exact_demand(heme_staff, d, [2], h_e)
+                add_exact_demand(heme_staff, d, [3], h_n)
+                if base_h_48 > 0: add_exact_demand(heme_staff, d, [5], h_48)
+                if base_h_812 > 0: add_exact_demand(heme_staff, d, [6], h_812)
+
+                if is_weekday and not is_holiday:
+                    if wd == 4: base_p_d, base_p_e, base_p_n, base_p_48, base_p_128 = p_f_d, p_f_e, p_f_n, p_f_48, p_f_128
                     else:
-                        p = {'D': p_mth_d, 'E': p_mth_e, 'N': p_mth_n, '4-8': p_mth_48, '12-8': p_mth_128}
+                        if p_split_enable:
+                            base_p_d = p_mth_d_1 if d < p_split_day else p_mth_d_2
+                            base_p_e = p_mth_e_1 if d < p_split_day else p_mth_e_2
+                            base_p_n = p_mth_n_1 if d < p_split_day else p_mth_n_2
+                            base_p_48 = p_mth_48_1 if d < p_split_day else p_mth_48_2
+                            base_p_128 = p_mth_128_1 if d < p_split_day else p_mth_128_2
+                        else: base_p_d, base_p_e, base_p_n, base_p_48, base_p_128 = p_mth_d, p_mth_e, p_mth_n, p_mth_48, p_mth_128
+                else: base_p_d, base_p_e, base_p_n, base_p_48, base_p_128 = p_we_d, p_we_e, p_we_n, 0, 0
+
+                manual_p_e = sum(1 for n in pall_staff if st.session_state.daily_shifts.get(n, {}).get(d) in ['E', '支-E'])
+                manual_p_n = sum(1 for n in pall_staff if st.session_state.daily_shifts.get(n, {}).get(d) in ['N', '支-N'])
+                if manual_p_e > base_p_e: base_p_e, base_p_48 = manual_p_e, 0
+                if manual_p_n > base_p_n: base_p_n, base_p_48 = manual_p_n, 0
+
+                p_d, p_e, p_n, p_48, p_128, _ = get_dynamic_demands(pall_staff, newbies_p, d, base_p_d, base_p_e, base_p_n, base_p_48, base_p_128, 0)
+                if base_p_d > 0: add_exact_demand(pall_staff, d, [1], p_d)
+                add_exact_demand(pall_staff, d, [2], p_e)
+                add_exact_demand(pall_staff, d, [3], p_n)
+                if base_p_48 > 0: add_exact_demand(pall_staff, d, [5], p_48)
+                if base_p_128 > 0: add_exact_demand(pall_staff, d, [4], p_128)
+
+                # 🔥 動態阿長 L 班聯動規則 (週一至週五且非國定假日) 🔥
+                hn_s = st.session_state.daily_shifts.get(hn_name, {}).get(d, '')
+                if is_weekday and not is_holiday:
+                    for n in active_staff:
+                        if n not in valid_leaders and st.session_state.daily_shifts.get(n, {}).get(d) != 'L':
+                            model.Add(work[(n, d, 10)] == 0)
+                    manual_L = sum(1 for n in active_staff if st.session_state.daily_shifts.get(n, {}).get(d) == 'L')
+                    
+                    if hn_s in ['Off', 'M']:
+                        # 阿長明確休假或行政 -> 強制鐵律必排 1 名同仁上 L
+                        model.Add(sum(work[(n, d, 10)] for n in active_staff) <= max(1, manual_L))
+                        model.Add(sum(work[(n, d, 10)] for n in valid_leaders) >= 1)
+                    elif hn_s == 'L':
+                        # 阿長親自排 L -> 同仁除非手動指定 L，否則不重複排 L
+                        model.Add(sum(work[(n, d, 10)] for n in active_staff) == manual_L)
+                    else:
+                        # 阿長留白或排 D -> 盡量排同仁 L，若全休 10 天卡住則容許缺 L 並標示出來
+                        model.Add(sum(work[(n, d, 10)] for n in active_staff) <= max(1, manual_L))
+                        sf_l = model.NewIntVar(0, 1, f'sf_l_{d}')
+                        model.Add(sum(work[(n, d, 10)] for n in valid_leaders) + sf_l >= 1)
+                        leader_shortfalls.append((d, sf_l))
                 else:
-                    p = {'D': p_we_d, 'E': p_we_e, 'N': p_we_n}
-                inp.demand_by_day[d] = {'血腫': h, '安寧': p}
-            inp.training = [{'name': n, 'shift': train_shift, 'days': int(train_days),
-                             'consecutive': bool(train_consecutive)} for n in newbie_list]
-            result = solve(inp)
-            if result['roster'] is None:
-                st.error(f"❌ 無解 ({result['status']})：請放寬休假天數或檢查預班衝突")
-            else:
-                st.success(f"✅ 排班完成（{result['status']}"
-                           + ("，可行解不保證最公平" if result['status'] == 'FEASIBLE' else "，已證明最佳") + "）")
-                if result.get('shortfalls'):
-                    st.error("🚨 缺班：" + "、".join(f"{d}日{g}{sh}缺{v}" for g, d, sh, v in result['shortfalls']))
-                if result.get('hn_assist'):
-                    st.info("👩‍⚕️ 阿長協助 L 日期：" + "、".join(f"{d}日" for d in result['hn_assist'])
-                            + "（同仁 Leader 排不出才安排）")
-                if result.get('unmet'):
-                    st.warning("⚠️ 未實現預班：" + "、".join(f"{n} {d}日{c}" for n, d, c in result['unmet']))
-                problems = validate(inp, result['roster'])
-                if problems:
-                    st.warning("獨立檢查提醒：")
-                    for prob in problems[:30]:
-                        st.write("- " + prob)
-                rows = []
-                for s in inp.staff:
-                    row = {'組別': s['group'], '姓名': s['name'], '屬性': s['attr']}
-                    for d in range(1, num_days + 1):
-                        row[str(d)] = result['roster'][s['name']][d - 1]
-                    rows.append(row)
+                    for n in active_staff:
+                        if st.session_state.daily_shifts.get(n, {}).get(d) != 'L': model.Add(work[(n, d, 10)] == 0)
+
+                hn_d = 1 if hn_s in ['D', 'L', '8-12', 'M', '公'] else 0
+                hn_e = 1 if hn_s in ['E', '12-8', '4-8', '1-8'] else 0
+                hn_n = 1 if hn_s in ['N'] else 0
+                
+                sf_sd = model.NewIntVar(0, 10, f'sf_sd_{d}')
+                model.Add(sum(work[(n, d, s)] for n in valid_n2 for s in idx_D_group) + sf_sd >= (1 - hn_d))
+                senior_shift_shortfalls.append(sf_sd)
+                
+                sf_se = model.NewIntVar(0, 10, f'sf_se_{d}')
+                model.Add(sum(work[(n, d, s)] for n in valid_n2 for s in idx_E_group) + sf_se >= (1 - hn_e))
+                senior_shift_shortfalls.append(sf_se)
+                
+                sf_sn = model.NewIntVar(0, 10, f'sf_sn_{d}')
+                model.Add(sum(work[(n, d, s)] for n in valid_n2 for s in idx_N_group) + sf_sn >= (1 - hn_n))
+                senior_shift_shortfalls.append(sf_sn)
+
+            max_off_var = model.NewIntVar(0, 31, 'max_off')
+            min_off_var = model.NewIntVar(0, 31, 'min_off')
+            for n in active_staff:
+                offs = sum(work[(n,d,0)] for d in range(1, num_days+1))
+                preset_offs = sum(1 for d, s in st.session_state.daily_shifts.get(n, {}).items() if s == 'Off')
+                personal_min_off = max(min_off_days, preset_offs)
+                personal_max_off = max(max_off_days, preset_offs)
+                model.Add(offs >= personal_min_off); model.Add(offs <= personal_max_off)
+                model.Add(max_off_var >= offs); model.Add(min_off_var <= offs)
+            
+            fairness_gap = max_off_var - min_off_var
+            excess_gap = model.NewIntVar(0, 31, 'excess_gap')
+            model.Add(excess_gap >= fairness_gap - allowed_off_gap)
+
+            total_offs = sum(work[(n,d,0)] for n in active_staff for d in range(1, num_days+1))
+            
+            model.Maximize(
+                total_offs * 10 
+                - sum(sf for d, sf in shortfall_vars) * 1000000 
+                - sum(surp for d, surp in surplus_vars) * 8000 
+                - sum(sf for d, sf in leader_shortfalls) * 500000
+                - sum(senior_shift_shortfalls) * senior_per_shift_weight 
+                - sum(shift_changes) * shift_consistency_weight 
+                - sum(fragmentation_penalties) * anti_frag_weight 
+                - sum(streak_penalties) * 800  
+                - excess_gap * 1000  
+                - fairness_gap * 5   
+                - max_48_var * balance_48_weight 
+            )
+
+            solver = cp_model.CpSolver()
+            solver.parameters.max_time_in_seconds = 30
+            status = solver.Solve(model)
+
+            if status in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
+                shortfall_amount = int(sum(solver.Value(sf) for d, sf in shortfall_vars))
+                surplus_amount = int(sum(solver.Value(surp) for d, surp in surplus_vars))
+                daily_shortfalls = {d: (solver.Value(sf) > 0) for d, sf in shortfall_vars}
+                
+                missing_snr_d, missing_snr_e, missing_snr_n = [], [], []
+                for d in range(1, num_days+1):
+                    hn_s = st.session_state.daily_shifts.get(hn_name, {}).get(d, 'Off')
+                    hn_d = 1 if hn_s in ['D', 'L', '8-12', 'M', '公'] else 0
+                    hn_e = 1 if hn_s in ['E', '12-8', '4-8', '1-8'] else 0
+                    hn_n = 1 if hn_s in ['N'] else 0
+                    if sum(solver.Value(work[(n, d, s)]) for n in valid_n2 for s in idx_D_group) + hn_d == 0: missing_snr_d.append(str(d))
+                    if sum(solver.Value(work[(n, d, s)]) for n in valid_n2 for s in idx_E_group) + hn_e == 0: missing_snr_e.append(str(d))
+                    if sum(solver.Value(work[(n, d, s)]) for n in valid_n2 for s in idx_N_group) + hn_n == 0: missing_snr_n.append(str(d))
+                
+                unrescued_l, rescued_l = [], []
+                missing_l_days = [d for d, sf in leader_shortfalls if solver.Value(sf) > 0]
+                for d_day in missing_l_days:
+                    hn_shift = st.session_state.daily_shifts.get(hn_name, {}).get(d_day, '')
+                    if hn_shift == 'D': rescued_l.append(str(d_day))
+                    else: unrescued_l.append(str(d_day))
+                
+                if unrescued_l: st.warning(f"⚠️ **待補 L 班日期 (阿長未排班日)：** {', '.join(unrescued_l)} 號（可請阿長補位或手動微調）")
+                if rescued_l: st.info(f"💡 **提示**：{', '.join(rescued_l)} 號阿長排 D 班，可直接支援 L 班！")
+                if missing_snr_d: st.warning(f"⚠️ **白班缺乏資深人員(N2+)：** {', '.join(missing_snr_d)} 號")
+                if missing_snr_e: st.warning(f"⚠️ **小夜缺乏資深人員(N2+)：** {', '.join(missing_snr_e)} 號")
+                if missing_snr_n: st.warning(f"⚠️ **大夜缺乏資深人員(N2+)：** {', '.join(missing_snr_n)} 號")
+                
+                if shortfall_amount > 0: st.error(f"🚨 嚴重警告！已達系統極限，仍有 {shortfall_amount} 個班次缺人。紅色標題日期為缺班日！")
+                elif surplus_amount > 0: st.info(f"💡 班表出爐！本月有 {surplus_amount} 個班次多出人力。")
+                elif not unrescued_l and not rescued_l and not missing_snr_d and not missing_snr_e and not missing_snr_n: st.success(f"✅ 完美報表產出！安全防護網已全數通過。請滑動下方表格預覽，或下載 Excel！")
+                
+                excel_data, ui_display_rows, ui_columns = [], [], ['組別', '姓名', '屬性']
+                for d in range(1, num_days+1):
+                    is_sf, is_ml = daily_shortfalls[d], (d in missing_l_days)
+                    if is_sf and is_ml: ui_columns.append(f"<div style='background-color:#E26B0A; color:white; padding:4px; border-radius:4px;'>{d}<br>缺班+L</div>")
+                    elif is_sf: ui_columns.append(f"<div style='background-color:#FFC7CE; color:#9C0006; padding:4px; border-radius:4px;'>{d}<br>缺班</div>")
+                    elif is_ml: ui_columns.append(f"<div style='background-color:#FFEB9C; color:#9C5700; padding:4px; border-radius:4px;'>{d}<br>缺L</div>")
+                    else: ui_columns.append(str(d))
+                ui_columns.extend(['OFF', 'N', 'E'])
+                
+                date_row = ['姓名', '屬性', '上月', '天數'] + [f"{month}/{d}" for d in range(1, num_days+1)] + ['OFF', 'N', 'E', '包班']
+                weekdays_map = {0: '一', 1: '二', 2: '三', 3: '四', 4: '五', 5: '六', 6: '日'}
+                week_row = ['星期', '', '', ''] + [weekdays_map[calendar.weekday(year, month, d)] for d in range(1, num_days+1)] + ['', '', '', '']
+                excel_data.extend([date_row, week_row])
+                
+                groups = [('🩸 【血腫組】', heme_staff, '血腫'), ('🕊️ 【安寧組】', pall_staff, '安寧'), ('👩‍⚕️ 【護理長】', [hn_name], '護理長')]
+                global_n, global_d, global_e = [0.0]*num_days, [0.0]*num_days, [0.0]*num_days
+                stats = {}
+                
+                for group_name, staff_list, short_name in groups:
+                    excel_data.append([group_name] + [''] * (len(date_row) - 1))
+                    grp_n, grp_d, grp_e = [0.0]*num_days, [0.0]*num_days, [0.0]*num_days
+                    
+                    for n in staff_list:
+                        user_pre_shifts = st.session_state.daily_shifts.get(n, {})
+                        row_shifts, display_row = [], []
+                        for d_day_idx in range(num_days):
+                            d = d_day_idx + 1
+                            if n == hn_name: assigned = st.session_state.daily_shifts.get(n, {}).get(d, 'Off')
+                            else:
+                                assigned = 'Off'
+                                for s in range(len(SHIFTS)):
+                                    if solver.Value(work[(n,d,s)]) == 1:
+                                        assigned = SHIFTS[s]
+                                        break
+                            row_shifts.append(assigned)
+                            if d in user_pre_shifts or (n == hn_name and assigned != 'Off'): display_row.append(f"<span style='color:red; font-weight:bold;'>{assigned}</span>")
+                            else: display_row.append(assigned)
+                            
+                            if n != hn_name:
+                                if assigned == 'N': grp_n[d_day_idx] += 1; global_n[d_day_idx] += 1
+                                elif assigned in ['D', 'L']: grp_d[d_day_idx] += 1; global_d[d_day_idx] += 1
+                                elif assigned == '8-12': grp_d[d_day_idx] += 0.5; global_d[d_day_idx] += 0.5
+                                elif assigned in ['E', '12-8']: grp_e[d_day_idx] += 1; global_e[d_day_idx] += 1
+                                elif assigned in ['4-8', '1-8']: grp_e[d_day_idx] += 0.5; global_e[d_day_idx] += 0.5
+                        
+                        f_type = st.session_state.fixed.get(n, "無 (三班混合)")
+                        ps = st.session_state.prev_status.get(n, {}).get('shift', 'Off')
+                        streak = st.session_state.prev_streak.get(n, 0)
+                        off_count = row_shifts.count('Off')
+                        n_count = row_shifts.count('N') + row_shifts.count('支-N')
+                        e_count = fmt_num(row_shifts.count('E') + row_shifts.count('12-8') + row_shifts.count('支-E') + 0.5*(row_shifts.count('4-8') + row_shifts.count('1-8')))
+                        
+                        b_count = 0
+                        if "白" in f_type and "新" not in f_type: b_count = row_shifts.count('D') + row_shifts.count('L') + 0.5 * row_shifts.count('8-12') + row_shifts.count('支-D')
+                        elif "固定小" in f_type: b_count = row_shifts.count('E') + row_shifts.count('12-8') + 0.5 * (row_shifts.count('4-8') + row_shifts.count('1-8')) + row_shifts.count('支-E')
+                        elif "固定大" in f_type: b_count = row_shifts.count('N') + row_shifts.count('支-N')
+                        elif "新" in f_type: b_count = row_shifts.count('D') + row_shifts.count('L') + 0.5 * row_shifts.count('8-12') + row_shifts.count('支-D')
+                        elif "前D後E" in f_type: b_count = row_shifts.count('D') + row_shifts.count('L') + 0.5 * row_shifts.count('8-12') + row_shifts.count('支-D') + row_shifts.count('E') + row_shifts.count('12-8') + 0.5 * (row_shifts.count('4-8') + row_shifts.count('1-8')) + row_shifts.count('支-E')
+                        b_str = fmt_num(b_count) if (b_count > 0 or f_type != "無 (三班混合)") else '-'
+                        
+                        excel_data.append([n, f_type, ps, streak] + row_shifts + [off_count, n_count, e_count, b_str])
+                        ui_display_rows.append([short_name, n, f_type] + display_row + [off_count, n_count, e_count])
+                        stats[n] = {
+                            '休假(Off)': off_count, '📍包班/新白': b_str, '白(D)': row_shifts.count('D'),
+                            '👑 Leader(L)': row_shifts.count('L'), '小(E)': row_shifts.count('E'), '大(N)': row_shifts.count('N'),
+                            '12-8': row_shifts.count('12-8'), '8-12 (0.5)': row_shifts.count('8-12'), '4-8 (0.5)': row_shifts.count('4-8'),
+                            '行政(M)': row_shifts.count('M'), '公假': row_shifts.count('公'),
+                            '支-D': row_shifts.count('支-D'), '支-E': row_shifts.count('支-E'), '支-N': row_shifts.count('支-N')
+                        }
+                    if short_name != '護理長':
+                        excel_data.append([f'{short_name}-N小計', '', '', ''] + [fmt_num(x) for x in grp_n] + ['', '', '', ''])
+                        excel_data.append([f'{short_name}-D小計', '', '', ''] + [fmt_num(x) for x in grp_d] + ['', '', '', ''])
+                        excel_data.append([f'{short_name}-E小計', '', '', ''] + [fmt_num(x) for x in grp_e] + ['', '', '', ''])
+
+                excel_data.append([''] * len(date_row))
+                excel_data.append(['全站總計 N', '', '', ''] + [fmt_num(x) for x in global_n] + ['', '', '', ''])
+                excel_data.append(['全站總計 D', '', '', ''] + [fmt_num(x) for x in global_d] + ['', '', '', ''])
+                excel_data.append(['全站總計 E', '', '', ''] + [fmt_num(x) for x in global_e] + ['', '', '', ''])
+                
                 st.markdown("### 📊 排班結果總覽 (可左右滑動)")
-                st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-                st.write("---"); st.write("### 📊 本月公平性檢查")
-                st.dataframe(fairness_table(inp, result['roster']), use_container_width=True, hide_index=True)
-                st.download_button("📥 下載 v6.9 Excel (班表/公平性/未實現/下月帳本)",
-                                   export_workbook(inp, result),
-                                   f"{int(year)}年{int(month)}月_排班表_v69.xlsx",
-                                   type="primary", use_container_width=True)
+                st.markdown(pd.DataFrame(ui_display_rows, columns=ui_columns).to_html(escape=False), unsafe_allow_html=True)
+                st.write("---"); st.write("### 📊 本月各班別總計")
+                st.dataframe(pd.DataFrame(stats).T)
+                
+                output = io.BytesIO()
+                with pd.ExcelWriter(output, engine='xlsxwriter') as writer: 
+                    pd.DataFrame(excel_data).to_excel(writer, sheet_name='總表', header=False, index=False)
+                    ws_main, workbook = writer.sheets['總表'], writer.book
+                    b_fmt = workbook.add_format({'align': 'center', 'valign': 'vcenter'})
+                    w_fmt = workbook.add_format({'bg_color': '#FFF2CC', 'align': 'center', 'valign': 'vcenter'})
+                    r_fmt = workbook.add_format({'font_color': 'red', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    rw_fmt = workbook.add_format({'bg_color': '#FFF2CC', 'font_color': 'red', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    h_fmt = workbook.add_format({'bold': True, 'bg_color': '#D9E1F2', 'align': 'center', 'valign': 'vcenter'})
+                    s_fmt = workbook.add_format({'bold': True, 'align': 'center', 'valign': 'vcenter', 'bg_color': '#E2EFDA'})
+                    sec_fmt = workbook.add_format({'bg_color': '#DDEBF7', 'bold': True, 'align': 'left', 'valign': 'vcenter', 'font_color': '#2F75B5'})
+                    sh_fmt = workbook.add_format({'bg_color': '#EAEAEA', 'bold': True, 'align': 'left', 'valign': 'vcenter', 'font_color': '#333333'})
+                    sn_fmt = workbook.add_format({'bg_color': '#EAEAEA', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    sw_fmt = workbook.add_format({'bg_color': '#DFD6A3', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    sf_fmt = workbook.add_format({'bg_color': '#FFC7CE', 'font_color': '#9C0006', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    ml_fmt = workbook.add_format({'bg_color': '#FFEB9C', 'font_color': '#9C5700', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    both_fmt = workbook.add_format({'bg_color': '#E26B0A', 'font_color': 'white', 'bold': True, 'align': 'center', 'valign': 'vcenter'})
+                    
+                    ws_main.set_column(0, 0, 16); ws_main.set_column(1, 1, 12); ws_main.set_column(2, 3, 6); ws_main.set_column(4, 3+num_days, 6) 
+                    for r_idx, row_data in enumerate(excel_data):
+                        if r_idx < 2: 
+                            for c_idx, val in enumerate(row_data):
+                                if 4 <= c_idx < 4 + num_days:
+                                    d = c_idx - 3
+                                    is_sf, is_ml = daily_shortfalls[d], (d in missing_l_days)
+                                    if is_sf and is_ml: ws_main.write(r_idx, c_idx, val, both_fmt)
+                                    elif is_sf: ws_main.write(r_idx, c_idx, val, sf_fmt)
+                                    elif is_ml: ws_main.write(r_idx, c_idx, val, ml_fmt)
+                                    else: ws_main.write(r_idx, c_idx, val, h_fmt)
+                                else: ws_main.write(r_idx, c_idx, val, h_fmt)
+                            continue
+                        name = row_data[0]
+                        if name in ['🩸 【血腫組】', '🕊️ 【安寧組】', '👩‍⚕️ 【護理長】']: ws_main.merge_range(r_idx, 0, r_idx, len(row_data)-1, name, sec_fmt); continue
+                        if '全站總計' in name:
+                            for c_idx, val in enumerate(row_data): ws_main.write(r_idx, c_idx, val, h_fmt)
+                            continue
+                        if '小計' in name:
+                            for c_idx, val in enumerate(row_data):
+                                if c_idx == 0: ws_main.write(r_idx, c_idx, val, sh_fmt)
+                                elif 4 <= c_idx < 4 + num_days: ws_main.write(r_idx, c_idx, val, sw_fmt if calendar.weekday(year, month, c_idx - 3) >= 5 else sn_fmt)
+                                else: ws_main.write(r_idx, c_idx, val, sn_fmt)
+                            continue
+                        if name == '': continue
+                        for c_idx, val in enumerate(row_data):
+                            if 4 <= c_idx < 4 + num_days:
+                                d = c_idx - 3; wd = calendar.weekday(year, month, d)
+                                is_pre = (name == hn_name and st.session_state.daily_shifts.get(name, {}).get(d)) or (name != hn_name and d in st.session_state.daily_shifts.get(name, {}))
+                                fmt = (rw_fmt if is_pre else w_fmt) if wd >= 5 else (r_fmt if is_pre else b_fmt)
+                                ws_main.write(r_idx, c_idx, val, fmt)
+                            elif c_idx >= 4 + num_days: ws_main.write(r_idx, c_idx, val, s_fmt) 
+                            else: ws_main.write(r_idx, c_idx, val, b_fmt)
+                    ws_main.freeze_panes(2, 4)
+                st.download_button("📥 下載嚴格邏輯版 Excel (純淨總表)", output.getvalue(), f"{year}年{month}月_排班表.xlsx", type="primary", use_container_width=True)
+            else: st.error("❌ 無解！(跨月防護或休假天數限制導致衝突，請嘗試放寬休假天數，或將部分固定班改為混合班)")
