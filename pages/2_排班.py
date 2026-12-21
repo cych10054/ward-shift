@@ -78,7 +78,7 @@ DEFAULT_RULES = {
         'shortfall': 1000000, 'senior': 50000, 'leader_missing': 200000,
         'streak': 3000, 'fragmentation': 1500, 'n_to_e': 800,
         'dev_48': 600, 'weekend_dev': 500, 'category_change': 300,
-        'off_gap': 1000, 'off_dev': 3000, 'l_dev': 600, 'surplus': 8000,
+        'off_gap': 1000, 'off_dev': 3000, 'l_dev': 600, 'surplus': 60000,
     },
 }
 
@@ -676,7 +676,7 @@ def solve(inp: RosterInput):
         under = m.NewIntVar(0, 31, f'offunder_{n}')
         off_under_vars.append(under)
         m.Add(under >= req_off - offs)
-        penalties.append((under, 20000))
+        penalties.append((under, 100000))
         m.Add(offs <= (31 if inp.rules.get('relax_offmax') else max(int(inp.rules.get('off_max', req_off + 2)), preset)))
         dev = m.NewIntVar(0, 31, f'offdev_{n}')
         m.AddAbsEquality(dev, offs - req_off)
