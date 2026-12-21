@@ -462,7 +462,7 @@ def solve(inp: RosterInput):
         if prev_cat in ('D', 'E'):
             m.Add(sum(cat_vars(n, 1, 'N')) == 0)
         for d in range(1, nd):
-            for prev_c, next_c in (('N', 'D'), ('E', 'D'), ('D', 'N'), ('E', 'N')):
+            for prev_c, next_c in (() if inp.rules.get('relax_transition') else (('N', 'D'), ('E', 'D'), ('D', 'N'), ('E', 'N'))):
                 m.Add(sum(cat_vars(n, d, prev_c)) + sum(cat_vars(n, d + 1, next_c)) <= 1)
             # N 接 E 軟罰分
             pen = m.NewBoolVar(f'n2e_{n}_{d}')
@@ -487,7 +487,7 @@ def solve(inp: RosterInput):
             m.Add(sum(x[n, d + k, 'N'] + x[n, d + k, '支-N'] for k in range(cap + 1)) <= cap)
 
         # 連上 / 連休（含跨月連上）
-        max_w, max_o = s['max_w'], (31 if '新人' in attr else s['max_o'])
+        max_w, max_o = (31, 31) if inp.rules.get('relax_streak') else (s['max_w'], (31 if '新人' in attr else s['max_o']))
         for d in range(1, nd - max_w + 1):
             m.Add(sum(x[n, d + k, 'Off'] for k in range(max_w + 1)) >= 1)
         if s['prev_streak']:
@@ -526,7 +526,7 @@ def solve(inp: RosterInput):
             fixed_cat = 'N'
         if fixed_cat:
             m.Add(sum(sum(cat_vars(n, d, fixed_cat)) for d in range(1, nd + 1))
-                  >= min(inp.rules['fixed_min_days'], nd))
+                  >= (0 if inp.rules.get('relax_fixed') else min(inp.rules['fixed_min_days'], nd)))
 
     # ---- 訓練：連續區塊 + 同組資深同班別 + 折抵 4-8
     training_day = {}   # (group, day) -> BoolVar 是否訓練日
@@ -612,7 +612,7 @@ def solve(inp: RosterInput):
         if is_weekday:
             if hn_code in ('Off', 'Off1', 'Off2', 'M', 'ACLS', '上課'):
                 m.Add(sum(x[n, d, 'L'] for n in names) <= max(1, manual_l))
-                m.Add(sum(x[n, d, 'L'] for n in leaders) >= 1)
+                m.Add(sum(x[n, d, 'L'] for n in leaders) >= (0 if inp.rules.get('relax_leader') else 1))
             elif hn_code == 'L':
                 m.Add(sum(x[n, d, 'L'] for n in names) == manual_l)
             else:
@@ -648,7 +648,7 @@ def solve(inp: RosterInput):
         under = m.NewIntVar(0, 31, f'offunder_{n}')
         m.Add(under >= req_off - offs)
         penalties.append((under, 20000))
-        m.Add(offs <= max(int(inp.rules.get('off_max', req_off + 2)), preset))
+        m.Add(offs <= (31 if inp.rules.get('relax_offmax') else max(int(inp.rules.get('off_max', req_off + 2)), preset)))
         dev = m.NewIntVar(0, 31, f'offdev_{n}')
         m.AddAbsEquality(dev, offs - req_off)
         penalties.append((dev, W['off_dev']))
@@ -700,7 +700,7 @@ def solve(inp: RosterInput):
     solver.parameters.num_search_workers = 8
     status = solver.Solve(m)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return {'status': str(status), 'roster': None, 'conflicts': diagnose_conflicts(inp)}
+        return {'status': str(status), 'roster': None, 'conflicts': diagnose_conflicts(inp) + ([] if inp.rules.get('_diagnosing') else diagnose_relax(inp))}
 
     roster = {}
     for s in inp.staff:
@@ -787,6 +787,28 @@ def diagnose_conflicts(inp):
             problems.append(f"{s['name']} 手排上班{locked_work}天，最多只能休{nd-locked_work}天（應休{req_off}天）")
     return problems
 
+
+
+def diagnose_relax(inp):
+    """逐一放寬一類條件試排，找出卡住的是哪一類，並列缺額日期。"""
+    import copy as _copy
+    out = []
+    trials = [
+        ('時差規則（N/E接D、只有Off接N）', {'relax_transition': True}, '請改上面列出的時差衝突格子'),
+        ('連上/連休天數上限', {'relax_streak': True}, '請放寬最多連上/連休，或在卡住的人預班中間加一天Off'),
+        ('包班最少天數', {'relax_fixed': True}, '固定班人員包班天數排不到，請降低包班最少天數或調整預假'),
+        ('平日L必排', {'relax_leader': True}, '平日Leader排不出來，請讓護理長空白日上L或調整Leader預假'),
+        ('休假最多天數', {'relax_offmax': True}, '有人預休太多，請減少預休或放寬最多休假'),
+    ]
+    for label, flags, advice in trials:
+        trial = _copy.deepcopy(inp)
+        trial.rules.update(flags); trial.rules['_diagnosing'] = True
+        trial.rules['solve_seconds'] = min(30, trial.rules.get('solve_seconds', 30))
+        r = solve(trial)
+        if r.get('roster'):
+            sf = '、'.join(f"{d}日{g}{sh}缺{v}" for g, d, sh, v in r.get('shortfalls', [])) or '無缺額'
+            out.append(f"卡在「{label}」：放寬後排得出來（{sf}）。{advice}")
+    return out
 
 # ---------------------------------------------------------------- 驗證 / 輸出
 def validate(inp: RosterInput, roster):
