@@ -964,6 +964,14 @@ def export_workbook(inp: RosterInput, result) -> bytes:
             for d in range(1, inp.num_days + 1):
                 row[str(d)] = roster[s['name']][d - 1]
             rows.append(row)
+        # 人力分析：班表下方逐日統計，一眼看出每天各班別人數
+        for group in ('血腫', '安寧'):
+            members = [s['name'] for s in inp.staff if s['group'] == group]
+            for sh in ('N', 'D', '8-12', 'E', '4-8', 'L', 'Off'):
+                row = {'組別': group, '姓名': f'{group}-{sh}', '屬性': '人力分析'}
+                for d in range(1, inp.num_days + 1):
+                    row[str(d)] = sum(1 for n in members if roster[n][d - 1] == sh)
+                rows.append(row)
         pd.DataFrame(rows).to_excel(xl, sheet_name='班表', index=False)
         fairness_table(inp, roster).to_excel(xl, sheet_name='公平性檢查', index=False)
         pd.DataFrame(
