@@ -503,12 +503,17 @@ def solve(inp: RosterInput):
         # 連上 / 連休（含跨月連上）
         max_w, max_o = (31, 31) if inp.rules.get('relax_streak') else (s['max_w'], (31 if '新人' in attr else s['max_o']))
         for d in range(1, nd - max_w + 1):
-            m.Add(sum(x[n, d + k, 'Off'] for k in range(max_w + 1)) >= 1)
+            # 連上上限改軟性：超過罰分並列出，不讓整張無解
+            pen = m.NewBoolVar(f'overstreak_{n}_{d}')
+            m.AddBoolOr([x[n, d + k, 'Off'] for k in range(max_w + 1)] + [pen])
+            penalties.append((pen, 30000))
         if s['prev_streak']:
             window = max(1, min(nd, max_w - s['prev_streak'] + 1))
             m.Add(sum(x[n, k, 'Off'] for k in range(1, window + 1)) >= 1)
         for d in range(1, nd - max_o + 1):
-            m.Add(sum(x[n, d + k, 'Off'] for k in range(max_o + 1)) <= max_o)
+            pen = m.NewBoolVar(f'overrest_{n}_{d}')
+            m.Add(sum(x[n, d + k, 'Off'] for k in range(max_o + 1)) <= max_o + pen)
+            penalties.append((pen, 10000))
         # 連上軟上限（max_w-1）罰分
         soft = max(1, max_w - 1)
         for d in range(1, nd - soft + 1):
