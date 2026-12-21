@@ -481,7 +481,7 @@ def solve(inp: RosterInput):
             m.Add(sum(x[n, d + k, 'N'] + x[n, d + k, '支-N'] for k in range(cap + 1)) <= cap)
 
         # 連上 / 連休（含跨月連上）
-        max_w, max_o = s['max_w'], s['max_o']
+        max_w, max_o = s['max_w'], (31 if '新人' in attr else s['max_o'])
         for d in range(1, nd - max_w + 1):
             m.Add(sum(x[n, d + k, 'Off'] for k in range(max_w + 1)) >= 1)
         if s['prev_streak']:
@@ -512,7 +512,7 @@ def solve(inp: RosterInput):
 
         # 包班至少天數（以大類計）
         fixed_cat = None
-        if '固定白' in attr or '新人' in attr:
+        if '固定白' in attr:
             fixed_cat = 'D'
         elif '固定小' in attr:
             fixed_cat = 'E'
