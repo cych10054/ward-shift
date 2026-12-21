@@ -681,7 +681,7 @@ def solve(inp: RosterInput):
     solver.parameters.num_search_workers = 8
     status = solver.Solve(m)
     if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return {'status': str(status), 'roster': None}
+        return {'status': str(status), 'roster': None, 'conflicts': diagnose_conflicts(inp)}
 
     roster = {}
     for s in inp.staff:
@@ -703,6 +703,66 @@ def solve(inp: RosterInput):
             'roster': roster, 'unmet': unmet, 'shortfalls': short,
             'objective': solver.ObjectiveValue(),
             'hn_assist': [d for d, v in hn_assist.items() if solver.Value(v)]}
+
+
+def diagnose_conflicts(inp):
+    """無解時逐項找出衝突日期：手排時差、連上、每日人力上限、休假。"""
+    problems = []
+    nd = inp.num_days
+    # 1) 手排相鄰時差衝突
+    for s in inp.active:
+        n = s['name']; req = inp.requests.get(n, {})
+        prev_cat = CAT.get(s['prev'])
+        if 1 in req and prev_cat in ('N', 'E') and CAT.get(req[1]) == 'D':
+            problems.append(f"{n} 跨月 {s['prev']} 接 1日{req[1]}（時差）")
+        if 1 in req and prev_cat in ('D', 'E') and CAT.get(req[1]) == 'N':
+            problems.append(f"{n} 跨月 {s['prev']} 接 1日N（只有Off接N）")
+        for d in range(1, nd):
+            a, b = CAT.get(req.get(d, '')), CAT.get(req.get(d + 1, ''))
+            if (a, b) in (('N', 'D'), ('E', 'D')):
+                problems.append(f"{n} {d}日{req[d]} 接 {d+1}日{req[d+1]}（時差）")
+            if b == 'N' and a in ('D', 'E'):
+                problems.append(f"{n} {d}日{req[d]} 接 {d+1}日N（只有Off接N）")
+        # 手排連上超過上限
+        streak = s['prev_streak']
+        for d in range(1, nd + 1):
+            code = req.get(d)
+            if code is None:
+                streak = 0
+            elif code in REST_LABELS:
+                streak = 0
+            else:
+                streak += 1
+                if streak > s['max_w']:
+                    problems.append(f"{n} 手排連上到 {d}日 已 {streak} 天（上限{s['max_w']}）")
+                    streak = 0
+    # 2) 每日人力上限：該組能上班的人 < 需求
+    for d in range(1, nd + 1):
+        dtype = day_type(inp.year, inp.month, d, inp.holidays)
+        for group in ('血腫', '安寧'):
+            members = [s for s in inp.active if s['group'] == group]
+            demand = inp.demand.get((group, dtype), {})
+            need = sum(demand.values())
+            avail = [s for s in members if inp.requests.get(s['name'], {}).get(d) not in REST_LABELS]
+            if len(avail) < need:
+                problems.append(f"{d}日 {group} 需求{need}人，但手排休假後只剩{len(avail)}人可上班")
+            for sh, cnt in demand.items():
+                if cnt == 0:
+                    continue
+                cat = CAT.get(sh)
+                can = [s for s in avail if cat in allowed_categories(s['attr'], d, nd)
+                       or inp.requests.get(s['name'], {}).get(d) == sh]
+                if sh == '4-8':
+                    can = [s for s in can if can_48(s['attr']) or inp.requests.get(s['name'], {}).get(d) == sh]
+                if len(can) < cnt:
+                    problems.append(f"{d}日 {group} {sh} 需求{cnt}人，能上的只有{len(can)}人")
+    # 3) 休假：手排上班太多，休不到應休天數
+    req_off = inp.required_off()
+    for s in inp.active:
+        locked_work = sum(1 for c in inp.requests.get(s['name'], {}).values() if c in SHIFTS and c != 'Off')
+        if nd - locked_work < req_off:
+            problems.append(f"{s['name']} 手排上班{locked_work}天，最多只能休{nd-locked_work}天（應休{req_off}天）")
+    return problems
 
 
 # ---------------------------------------------------------------- 驗證 / 輸出
@@ -1305,7 +1365,9 @@ with tab_run:
                              'consecutive': bool(train_consecutive)} for n in newbie_list]
             result = solve(inp)
             if result['roster'] is None:
-                st.error(f"❌ 無解 ({result['status']})：請放寬休假天數或檢查預班衝突")
+                st.error(f"❌ 無解 ({result['status']})，衝突如下：")
+                for c in result.get('conflicts') or ['未找出單一衝突，可能是多個條件互相卡住，請放寬休假或連上天數']:
+                    st.write('• ' + c)
             else:
                 st.success(f"✅ 排班完成（{result['status']}"
                            + ("，可行解不保證最公平" if result['status'] == 'FEASIBLE' else "，已證明最佳") + "）")
