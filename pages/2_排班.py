@@ -15,11 +15,17 @@
 from __future__ import annotations
 
 import calendar
+import copy as _copy
 import io
 import json
+import os
 from collections import Counter, defaultdict
+from datetime import datetime
 
 import pandas as pd
+import streamlit as st
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 from ortools.sat.python import cp_model
 
 SHIFTS = ['Off', 'D', 'E', 'N', '12-8', '4-8', '8-12', '1-8', 'M', '公', 'L',
@@ -97,11 +103,15 @@ def normalize_cell(val):
         return '上課'
     if v in ('OFF', '休', 'O', '0', 'OF'):
         return 'Off'
-    aliases = {'48': '4-8', '18': '1-8', '128': '12-8', '812': '8-12', 'ND': '支-D', 'ND-E': '支-E', 'NDE': '支-E', 'ND-D': '支-D', 'NDD': '支-D', 'ND-N': '支-N', 'NDN': '支-N',
-               '行政': 'M', '公假': '公', 'LEADER': 'L',
-               '支D': '支-D', '支E': '支-E', '支N': '支-N',
-               'DE': 'D/E', 'E/48': 'E/4-8',
-               '不N': '勿N', '不D': '勿D', '不E': '勿E'}
+    aliases = {
+        '48': '4-8', '18': '1-8', '128': '12-8', '812': '8-12',
+        'ND': '支-D', 'ND-E': '支-E', 'NDE': '支-E', 'ND-D': '支-D',
+        'NDD': '支-D', 'ND-N': '支-N', 'NDN': '支-N',
+        '行政': 'M', '公假': '公', 'LEADER': 'L',
+        '支D': '支-D', '支E': '支-E', '支N': '支-N',
+        'DE': 'D/E', 'E/48': 'E/4-8',
+        '不N': '勿N', '不D': '勿D', '不E': '勿E'
+    }
     return aliases.get(v, v)
 
 
@@ -335,8 +345,8 @@ def parse_workbook(file_bytes, fallback_year=None, fallback_month=None) -> Roste
             streak = 0
         inp.staff.append({
             'group': group, 'name': name,
-            'leader': _truthy(srow.get('可當Leader', '')) if srow is not None else next((x[2] for x in DEFAULT_STAFF if x[1]==name), False),
-            'senior': _truthy(srow.get('資深(N2+)', '')) if srow is not None else next((x[3] for x in DEFAULT_STAFF if x[1]==name), False),
+            'leader': _truthy(srow.get('可當Leader', '')) if srow is not None else next((x[2] for x in DEFAULT_STAFF if x[1] == name), False),
+            'senior': _truthy(srow.get('資深(N2+)', '')) if srow is not None else next((x[3] for x in DEFAULT_STAFF if x[1] == name), False),
             'attr': normalize_attr(r.get('屬性', '')),
             'max_w': int(float(srow.get('最多連上(天)', 5) or 5)) if srow is not None else 5,
             'max_o': int(float(srow.get('最多連休(天)', 4) or 4)) if srow is not None else 4,
@@ -415,37 +425,33 @@ def solve(inp: RosterInput):
     leader_missing_vars = []
     off_under_vars = []
 
-    # 訓練班別可突破屬性邊界（綜合班大夜訓練不必先手填N）；總量以訓練天數/手填量為上限，避免被當一般人力
     training_shift = {}
     for t in inp.training:
         if t['name'] in names and t['days'] > 0:
             training_shift[t['name']] = t
+
     # ---- 個人約束
     for s in active:
         n, attr = s['name'], s['attr']
         req = inp.requests.get(n, {})
         for d in range(1, nd + 1):
             code = req.get(d)
-            # 屬性邊界（手動指定可覆蓋當日）
             allowed = allowed_categories(attr, d, nd)
             tshift = training_shift.get(n, {}).get('shift')
             for sh in SHIFTS:
                 if sh == 'Off':
                     continue
                 if sh == 'L' and s['leader']:
-                    continue  # Leader可上L，不受固定班屬性限制（如固定小Leader上L）
+                    continue
                 if CAT[sh] not in allowed and code != sh and sh != tshift:
                     m.Add(x[n, d, sh] == 0)
-            # 4-8 資格（小夜訓練者可上4-8時段以外的訓練班別本身）
             if not can_48(attr) and code != '4-8' and tshift != '4-8':
                 m.Add(x[n, d, '4-8'] == 0)
-            # 手動專屬班別：M/公/支班/L 僅手動填才可排
             for sh in ('M', '公', '支-D', '支-E', '支-N'):
                 if code != sh:
                     m.Add(x[n, d, sh] == 0)
             if code != 'L' and not s['leader']:
                 m.Add(x[n, d, 'L'] == 0)
-            # 勿 / either-or 為硬邊界
             if code in ('勿D', '勿E', '勿N'):
                 banned = code[1]
                 m.Add(sum(cat_vars(n, d, banned)) == 0)
@@ -455,16 +461,13 @@ def solve(inp: RosterInput):
             elif code == 'E/4-8':
                 m.Add(x[n, d, 'E'] + x[n, d, '4-8'] == 1)
             elif code == 'Off2':
-                # 休假②是整段第二優先，可稍微調整：盡量實現，改掉會列清單
                 miss = m.NewBoolVar(f'off2miss_{n}_{d}')
                 m.Add(x[n, d, 'Off'] + miss == 1)
                 penalties.append((miss, 8000))
                 wish_misses.append((n, d, code, miss))
             elif code in REST_LABELS:
-                # 休假①與一般手填休假鎖死，不准改
                 m.Add(x[n, d, 'Off'] == 1)
             elif code in SHIFTS and code != 'Off':
-                # 手排鎖死：手填的班別不准改
                 m.Add(x[n, d, code] == 1)
 
         # 跨月 + 時差硬規則
@@ -477,11 +480,9 @@ def solve(inp: RosterInput):
         for d in range(1, nd):
             for prev_c, next_c in (() if inp.rules.get('relax_transition') else (('N', 'D'), ('E', 'D'), ('D', 'N'), ('E', 'N'))):
                 m.Add(sum(cat_vars(n, d, prev_c)) + sum(cat_vars(n, d + 1, next_c)) <= 1)
-            # N 接 E 軟罰分
             pen = m.NewBoolVar(f'n2e_{n}_{d}')
             m.Add(pen >= sum(cat_vars(n, d, 'N')) + sum(cat_vars(n, d + 1, 'E')) - 1)
             penalties.append((pen, W['n_to_e']))
-            # 大類跳換
             for c1 in 'DEN':
                 for c2 in 'DEN':
                     if c1 != c2:
@@ -491,7 +492,6 @@ def solve(inp: RosterInput):
 
         # 連續大夜上限
         cap = inp.rules['max_consecutive_night']
-        # 手排連續大夜超過上限時以手排為準（鎖死），不讓整張無解
         _streak = 0
         for _d in range(1, nd + 1):
             _streak = _streak + 1 if req.get(_d) in ('N', '支-N') else 0
@@ -503,7 +503,6 @@ def solve(inp: RosterInput):
         # 連上 / 連休（含跨月連上）
         max_w, max_o = (31, 31) if inp.rules.get('relax_streak') else (s['max_w'], (31 if '新人' in attr else s['max_o']))
         for d in range(1, nd - max_w + 1):
-            # 連上上限改軟性：超過罰分並列出，不讓整張無解
             pen = m.NewBoolVar(f'overstreak_{n}_{d}')
             m.AddBoolOr([x[n, d + k, 'Off'] for k in range(max_w + 1)] + [pen])
             penalties.append((pen, 30000))
@@ -514,7 +513,6 @@ def solve(inp: RosterInput):
             pen = m.NewBoolVar(f'overrest_{n}_{d}')
             m.Add(sum(x[n, d + k, 'Off'] for k in range(max_o + 1)) <= max_o + pen)
             penalties.append((pen, 10000))
-        # 連上軟上限（max_w-1）罰分
         soft = max(1, max_w - 1)
         for d in range(1, nd - soft + 1):
             pen = m.NewBoolVar(f'streak_{n}_{d}')
@@ -535,14 +533,13 @@ def solve(inp: RosterInput):
             m.Add(iso >= work[d - 1] - work[d] + work[d + 1] - 1)
             penalties.append((iso, W['fragmentation']))
 
-        # 訓練突破屬性的班別只排訓練量，不被拿去補一般人力
         if n in training_shift:
             tsh = training_shift[n]['shift']
             if CAT.get(tsh) not in allowed_categories(attr, 1, nd):
                 manual_t = sum(1 for c in req.values() if c == tsh)
                 m.Add(sum(x[n, d, tsh] for d in range(1, nd + 1))
                       <= max(int(training_shift[n]['days']), manual_t))
-        # 包班至少天數（以大類計）
+
         fixed_cat = None
         if '固定白' in attr:
             fixed_cat = 'D'
@@ -555,7 +552,7 @@ def solve(inp: RosterInput):
                   >= (0 if inp.rules.get('relax_fixed') else min(inp.rules['fixed_min_days'], nd)))
 
     # ---- 訓練：連續區塊 + 同組資深同班別 + 折抵 4-8
-    training_day = {}   # (group, day) -> BoolVar 是否訓練日
+    training_day = {}
     for t in ([] if inp.rules.get('relax_training') else inp.training):
         n, sh, days = t['name'], t['shift'], t['days']
         if n not in names or days <= 0:
@@ -576,7 +573,6 @@ def solve(inp: RosterInput):
                 m.Add(sum(x[sn, d, sh] for sn in seniors) >= on[d])
             if sh == 'N':
                 for d2 in range(2, nd + 1):
-                    # 訓練區塊第一天前一天 Off（前一天也是訓練則免）
                     m.Add(x[n, d2 - 1, 'Off'] + on[d2 - 1] >= on[d2])
             if group == '血腫' and sh == 'E':
                 key = (group, d)
@@ -587,10 +583,10 @@ def solve(inp: RosterInput):
                     m.AddMaxEquality(both, [training_day[key], on[d]])
                     training_day[key] = both
 
-    # ---- 每日人力（兩組分開）+ 資深覆蓋（各組各大類）+ L 共用
+    # ---- 每日人力（兩組分開）+ 資深覆蓋 + L 共用
     hn = inp.hn
     hn_req = inp.requests.get(hn['name'], {}) if hn else {}
-    hn_assist = {}  # 阿長預設空著，L 排不出才協助
+    hn_assist = {}
     leaders = [s['name'] for s in active if s['leader']]
     for d in range(1, nd + 1):
         dtype = day_type(inp.year, inp.month, d, inp.holidays)
@@ -602,13 +598,11 @@ def solve(inp: RosterInput):
                 if sh not in IDX:
                     continue
                 target = need
-                # 大夜訓練前一天Off；小夜訓練血腫可代替4-8、安寧維持2E+4-8；訓練班別需求 +1（訓練者額外）
                 expr = sum(x[n, d, sh] for n in members)
                 sf = m.NewIntVar(0, 30, f'sf_{group}_{d}_{sh}')
                 surp = m.NewIntVar(0, 30, f'surp_{group}_{d}_{sh}')
                 td = None if inp.rules.get('relax_training') else training_day.get((group, d))
                 if sh == '4-8' and td is not None and need > 0 and group == '血腫':
-                    # target = need * (1 - td)
                     m.Add(expr + sf - surp == need - need * td)
                 else:
                     extra = 0 if inp.rules.get('relax_training') else sum(
@@ -619,7 +613,6 @@ def solve(inp: RosterInput):
                 surpluses.append(surp)
                 penalties.append((sf, W['shortfall']))
                 penalties.append((surp, W['surplus']))
-            # 資深覆蓋（預設兩組合併，沿用 v6.7；rules senior_scope=group 改各組）
             if inp.rules.get('senior_scope') == 'group':
                 for cat in 'DEN':
                     seniors = [s['name'] for s in active if s['group'] == group and s['senior']]
@@ -633,7 +626,6 @@ def solve(inp: RosterInput):
                 hn_cat = 1 if CAT.get(hn_req.get(d, '')) == cat else 0
                 m.Add(sum(sum(cat_vars(n, d, cat)) for n in seniors) + sf >= 1 - hn_cat)
                 penalties.append((sf, W['senior']))
-        # L：平日阿長 Off/M 時強制 1 名 Leader；阿長 L 時不重複；留白盡量排
         hn_code = hn_req.get(d, '')
         manual_l = sum(1 for n in names if inp.requests.get(n, {}).get(d) == 'L')
         if is_weekday:
@@ -643,7 +635,6 @@ def solve(inp: RosterInput):
             elif hn_code == 'L':
                 m.Add(sum(x[n, d, 'L'] for n in names) == manual_l)
             else:
-                # 阿長空著 = 備援：先排同仁 Leader，真的排不出才請阿長協助 L
                 m.Add(sum(x[n, d, 'L'] for n in names) <= max(1, manual_l))
                 assist = m.NewBoolVar(f'hn_assist_{d}')
                 hn_assist[d] = assist
@@ -657,13 +648,13 @@ def solve(inp: RosterInput):
                 if inp.requests.get(n, {}).get(d) != 'L':
                     m.Add(x[n, d, 'L'] == 0)
 
-    # 週日 D 分散：同一人週日 D 超過1次罰分
     sundays = [d for d in range(1, nd + 1) if calendar.weekday(inp.year, inp.month, d) == 6]
     for n in names:
         cnt = sum(x[n, d, 'D'] for d in sundays)
         over = m.NewIntVar(0, 10, f'sunD_{n}')
         m.Add(over >= cnt - 1)
         penalties.append((over, 20000))
+
     # ---- 公平：休假總量 / 假日休 / 4-8（組內合格者）/ L
     req_off = inp.required_off()
     off_counts = {}
@@ -671,8 +662,6 @@ def solve(inp: RosterInput):
         preset = sum(1 for c in inp.requests.get(n, {}).values() if c in REST_LABELS)
         offs = sum(x[n, d, 'Off'] for d in range(1, nd + 1))
         off_counts[n] = offs
-        locked_work = sum(1 for c in inp.requests.get(n, {}).values() if c in SHIFTS and c != 'Off')
-        # 應休是目標不是硬下限：人力總量不足時寧可列出少休者，也不要整張無解
         under = m.NewIntVar(0, 31, f'offunder_{n}')
         off_under_vars.append(under)
         m.Add(under >= req_off - offs)
@@ -704,8 +693,12 @@ def solve(inp: RosterInput):
         eligible = [n for n in members if can_48(by_name[n]['attr'])]
         if not eligible:
             continue
-        total_48 = sum(inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})
-                       .get('4-8', 0) for d in range(1, nd + 1))
+        # 優先讀取 UI 的 demand_by_day，若無則退回預設 inp.demand
+        total_48 = sum(
+            ((inp.demand_by_day.get(d, {}).get(group) if getattr(inp, 'demand_by_day', None) else None)
+             or inp.demand.get((group, day_type(inp.year, inp.month, d, inp.holidays)), {})).get('4-8', 0)
+            for d in range(1, nd + 1)
+        )
         target = round(total_48 / len(eligible))
         for n in eligible:
             cnt = sum(x[n, d, '4-8'] for d in range(1, nd + 1))
@@ -723,7 +716,6 @@ def solve(inp: RosterInput):
             m.AddAbsEquality(dev, cnt + inp.ledger.get(n, {}).get('prev_l', 0) - target_l)
             penalties.append((dev, W['l_dev']))
 
-    # 搜尋提示：手填格照填，其餘先猜屬性班別，幫助求解器先找到人力足的解
     for s_ in active:
         n = s_['name']
         pref = 'D' if '固定白' in s_['attr'] or '新人' in s_['attr'] else \
@@ -749,11 +741,10 @@ def solve(inp: RosterInput):
                           else hn_req.get(d, 'Off') if hn_req.get(d) in SHIFTS else 'Off')
                          for d in range(1, nd + 1)]
         elif n not in names:
-            roster[n] = ['Off'] * nd  # 新人訓練不排班：整列Off、不計人力
+            roster[n] = ['Off'] * nd
         else:
             roster[n] = [next(sh for sh in SHIFTS if solver.Value(x[n, d, sh]))
                          for d in range(1, nd + 1)]
-            # 還原休假標籤
             for d, code in inp.requests.get(n, {}).items():
                 if code in ('ACLS', '上課') and roster[n][d - 1] == 'Off':
                     roster[n][d - 1] = code
@@ -770,10 +761,8 @@ def solve(inp: RosterInput):
 
 
 def diagnose_conflicts(inp):
-    """無解時逐項找出衝突日期：手排時差、連上、每日人力上限、休假。"""
     problems = []
     nd = inp.num_days
-    # 1) 手排相鄰時差衝突
     for s in inp.active:
         n = s['name']; req = inp.requests.get(n, {})
         prev_cat = CAT.get(s['prev'])
@@ -787,7 +776,6 @@ def diagnose_conflicts(inp):
                 problems.append(f"{n} {d}日{req[d]} 接 {d+1}日{req[d+1]}（時差）")
             if b == 'N' and a in ('D', 'E'):
                 problems.append(f"{n} {d}日{req[d]} 接 {d+1}日N（只有Off接N）")
-        # 手排連上超過上限
         streak = s['prev_streak']
         for d in range(1, nd + 1):
             code = req.get(d)
@@ -800,7 +788,6 @@ def diagnose_conflicts(inp):
                 if streak > s['max_w']:
                     problems.append(f"{n} 手排連上到 {d}日 已 {streak} 天（上限{s['max_w']}）")
                     streak = 0
-    # 2) 每日人力上限：該組能上班的人 < 需求
     for d in range(1, nd + 1):
         dtype = day_type(inp.year, inp.month, d, inp.holidays)
         for group in ('血腫', '安寧'):
@@ -820,7 +807,6 @@ def diagnose_conflicts(inp):
                     can = [s for s in can if can_48(s['attr']) or inp.requests.get(s['name'], {}).get(d) == sh]
                 if len(can) < cnt:
                     problems.append(f"{d}日 {group} {sh} 需求{cnt}人，能上的只有{len(can)}人")
-    # 2b) 訓練：手填班別與訓練設定衝突
     for t in inp.training:
         n, sh, days = t['name'], t['shift'], t['days']
         req = inp.requests.get(n, {})
@@ -831,7 +817,6 @@ def diagnose_conflicts(inp):
             first = min(manual_t)
             if first > 1 and (first - 1) in req and req.get(first - 1) not in REST_LABELS and req.get(first - 1) != 'N':
                 problems.append(f"{n} {first}日N訓練前一天（{first-1}日）不是Off")
-    # 3) 休假：手排上班太多，休不到應休天數
     req_off = inp.required_off()
     for s in inp.active:
         locked_work = sum(1 for c in inp.requests.get(s['name'], {}).values() if c in SHIFTS and c != 'Off')
@@ -840,10 +825,7 @@ def diagnose_conflicts(inp):
     return problems
 
 
-
 def diagnose_relax(inp):
-    """逐一放寬一類條件試排，找出卡住的是哪一類，並列缺額日期。"""
-    import copy as _copy
     out = []
     trials = [
         ('時差規則（N/E接D、只有Off接N）', {'relax_transition': True}, '請改上面列出的時差衝突格子'),
@@ -866,12 +848,12 @@ def diagnose_relax(inp):
         if r.get('roster'):
             sf = '、'.join(f"{d}日{g}{sh}缺{v}" for g, d, sh, v in r.get('shortfalls', [])) or '無缺額'
             out.append(f"卡在「{label}」：放寬後排得出來（{sf}）。{advice}")
-            break  # 找到第一個可行動的解釋就停，避免無解時等太久
+            break
     return out
+
 
 # ---------------------------------------------------------------- 驗證 / 輸出
 def validate(inp: RosterInput, roster):
-    """獨立檢查（不看目標函數），回傳問題清單。"""
     problems = []
     nd = inp.num_days
     by_name = {s['name']: s for s in inp.staff}
@@ -907,7 +889,7 @@ def validate(inp: RosterInput, roster):
                         t['shift'] == 'E' and by_name[t['name']]['group'] == group
                         and roster[t['name']][d - 1] == 'E'
                         for t in inp.training if t['name'] in roster):
-                    continue  # 僅血腫小夜訓練：2個小夜代替4-8；安寧/大夜訓練不折抵
+                    continue
                 if counts.get(sh, 0) < need:
                     problems.append(f'{d}日 {group} {sh} 缺 {need - counts.get(sh, 0)} 人')
             if inp.rules.get('senior_scope') == 'group':
@@ -956,30 +938,141 @@ def fairness_table(inp: RosterInput, roster):
 
 def export_workbook(inp: RosterInput, result) -> bytes:
     roster = result['roster']
+    nd = inp.num_days
     out = io.BytesIO()
+
+    fill_header  = PatternFill('solid', fgColor='D9E1F2')
+    fill_weekend = PatternFill('solid', fgColor='FFF2CC')
+    fill_group   = PatternFill('solid', fgColor='E8EEF5')
+    fill_stat    = PatternFill('solid', fgColor='E2EFDA')
+    fill_analyze = PatternFill('solid', fgColor='F2F2F2')
+    font_bold    = Font(bold=True)
+    font_wk_head = Font(bold=True, color='9C0006')
+    align_c      = Alignment(horizontal='center', vertical='center')
+
+    weekdays_full = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日']
+    stat_headers = ['OFF', 'N', 'N(0.5)', 'D', 'D(M)', 'D(0.5)', 'E', 'E/0.5']
+
     with pd.ExcelWriter(out, engine='openpyxl') as xl:
-        rows = []
-        for s in inp.staff:
-            row = {'組別': s['group'], '姓名': s['name'], '屬性': s['attr']}
-            for d in range(1, inp.num_days + 1):
-                row[str(d)] = roster[s['name']][d - 1]
-            rows.append(row)
-        # 人力分析：班表下方逐日統計，一眼看出每天各班別人數
-        for group in ('血腫', '安寧'):
-            members = [s['name'] for s in inp.staff if s['group'] == group]
+        wb = xl.book
+        ws = wb.create_sheet('班表')
+        if 'Sheet' in wb.sheetnames:
+            del wb['Sheet']
+
+        # Row 1: 日期列
+        ws.cell(1, 1, '組別')
+        ws.cell(1, 2, '姓名')
+        ws.cell(1, 3, '屬性')
+        for d in range(1, nd + 1):
+            ws.cell(1, 3 + d, f'{inp.month}/{d}')
+        for i, h in enumerate(stat_headers):
+            ws.cell(1, 4 + nd + i, h)
+
+        # Row 2: 星期列
+        ws.cell(2, 1, '星期')
+        for d in range(1, nd + 1):
+            wd = calendar.weekday(inp.year, inp.month, d)
+            ws.cell(2, 3 + d, weekdays_full[wd])
+
+        is_wk = {d: (calendar.weekday(inp.year, inp.month, d) >= 5 or d in inp.holidays)
+                 for d in range(1, nd + 1)}
+        for c in range(1, 4 + nd + len(stat_headers)):
+            for r in (1, 2):
+                cell = ws.cell(r, c)
+                cell.alignment = align_c
+                if 4 <= c < 4 + nd and is_wk[c - 3]:
+                    cell.fill = fill_weekend
+                    cell.font = font_wk_head
+                elif c >= 4 + nd:
+                    cell.fill = fill_stat
+                    cell.font = font_bold
+                else:
+                    cell.fill = fill_header
+                    cell.font = font_bold
+
+        cur_row = 3
+        group_ranges = {}
+        first_day_col = get_column_letter(4)
+        last_day_col  = get_column_letter(3 + nd)
+
+        for grp in ('血腫', '安寧', '護理長'):
+            members = [s for s in inp.staff if s['group'] == grp]
+            if not members:
+                continue
+            ws.merge_cells(start_row=cur_row, start_column=1,
+                           end_row=cur_row, end_column=3 + nd + len(stat_headers))
+            gcell = ws.cell(cur_row, 1, f'【{grp}】')
+            gcell.fill = fill_group
+            gcell.font = font_bold
+            gcell.alignment = Alignment(horizontal='left', vertical='center')
+            cur_row += 1
+
+            start_r = cur_row
+            for s in members:
+                n = s['name']
+                ws.cell(cur_row, 1, grp).alignment = align_c
+                ws.cell(cur_row, 2, n).alignment = align_c
+                ws.cell(cur_row, 3, s['attr']).alignment = align_c
+
+                for d in range(1, nd + 1):
+                    cell = ws.cell(cur_row, 3 + d, roster[n][d - 1])
+                    cell.alignment = align_c
+                    if is_wk[d]:
+                        cell.fill = fill_weekend
+
+                # 右側動態統計公式（比照班表test）
+                rng = f'{first_day_col}{cur_row}:{last_day_col}{cur_row}'
+                formulas = [
+                    f'=COUNTIF({rng},"Off")+COUNTIF({rng},"OFF")+COUNTIF({rng},"ACLS")+COUNTIF({rng},"上課")',
+                    f'=COUNTIF({rng},"N")+COUNTIF({rng},"支-N")',
+                    f'=0',
+                    f'=COUNTIF({rng},"D")+COUNTIF({rng},"L")+COUNTIF({rng},"支-D")',
+                    f'=COUNTIF({rng},"M")+COUNTIF({rng},"公")',
+                    f'=COUNTIF({rng},"8-12")',
+                    f'=COUNTIF({rng},"E")+COUNTIF({rng},"12-8")+COUNTIF({rng},"支-E")',
+                    f'=COUNTIF({rng},"4-8")+COUNTIF({rng},"1-8")',
+                ]
+                for i, fm in enumerate(formulas):
+                    scell = ws.cell(cur_row, 4 + nd + i, fm)
+                    scell.fill = fill_stat
+                    scell.alignment = align_c
+                cur_row += 1
+            group_ranges[grp] = (start_r, cur_row - 1)
+
+        # 下方人力分析列（兩組分開，用 COUNTIF 動態統計）
+        for grp in ('血腫', '安寧'):
+            if grp not in group_ranges:
+                continue
+            r1, r2 = group_ranges[grp]
             for sh in ('N', 'D', '8-12', 'E', '4-8', 'L', 'Off'):
-                row = {'組別': group, '姓名': f'{group}-{sh}', '屬性': '人力分析'}
-                for d in range(1, inp.num_days + 1):
-                    row[str(d)] = sum(1 for n in members if roster[n][d - 1] == sh)
-                rows.append(row)
-        pd.DataFrame(rows).to_excel(xl, sheet_name='班表', index=False)
+                ws.cell(cur_row, 1, grp).alignment = align_c
+                ws.cell(cur_row, 2, f'{grp}-{sh}').alignment = align_c
+                ws.cell(cur_row, 3, '人力分析').alignment = align_c
+                for c in (1, 2, 3):
+                    ws.cell(cur_row, c).fill = fill_analyze
+                    ws.cell(cur_row, c).font = font_bold
+                for d in range(1, nd + 1):
+                    col_l = get_column_letter(3 + d)
+                    cell = ws.cell(cur_row, 3 + d, f'=COUNTIF({col_l}{r1}:{col_l}{r2},"{sh}")')
+                    cell.alignment = align_c
+                    cell.fill = fill_weekend if is_wk[d] else fill_analyze
+                cur_row += 1
+
+        ws.column_dimensions['A'].width = 9
+        ws.column_dimensions['B'].width = 14
+        ws.column_dimensions['C'].width = 14
+        for d in range(1, nd + 1):
+            ws.column_dimensions[get_column_letter(3 + d)].width = 7
+        for i in range(len(stat_headers)):
+            ws.column_dimensions[get_column_letter(4 + nd + i)].width = 7.5
+        ws.freeze_panes = 'D3'
+
         fairness_table(inp, roster).to_excel(xl, sheet_name='公平性檢查', index=False)
         pd.DataFrame(
             [{'姓名': n, '日期': d, '預班': c} for n, d, c in result.get('unmet', [])]
             or [{'姓名': '', '日期': '', '預班': '全部實現'}]
         ).to_excel(xl, sheet_name='未實現預班', index=False)
-        weekend = [d for d in range(1, inp.num_days + 1)
-                   if calendar.weekday(inp.year, inp.month, d) >= 5 or d in inp.holidays]
+        weekend = [d for d in range(1, nd + 1) if is_wk[d]]
         pd.DataFrame([{
             '姓名': s['name'],
             '上月4-8': roster[s['name']].count('4-8'),
@@ -990,23 +1083,15 @@ def export_workbook(inp: RosterInput, result) -> bytes:
         pd.DataFrame({'說明': [
             f"求解狀態: {result['status']}（FEASIBLE = 可行解，不保證最公平）",
             '血腫/安寧分開排，僅 L 共用；支班僅手動指派。',
+            '右側統計與下方人力分析皆為 Excel 動態公式，阿長微調後會自動重算。',
             '休假未達應休: ' + ('、'.join(f"{n}休{o}天(應休{r})" for n, o, r in result.get('off_below', [])) or '全員達標'),
-            '阿長微調後可上傳回系統選「只檢查」驗證硬規則。',
         ]}).to_excel(xl, sheet_name='說明', index=False)
     return out.getvalue()
 
 
-# ================= 舊介面（保留） =================
-import streamlit as st
-import pandas as pd
-import calendar
-from ortools.sat.python import cp_model
-import io, json, os
-from datetime import datetime
-
+# ================= Streamlit 介面 =================
 st.set_page_config(page_title="護理排班系統 v6.9", layout="wide")
 
-# --- 1. CSS 設計 ---
 st.markdown("""
     <style>
     [data-testid="stSidebar"] { left: unset; right: 0; border-left: 1px solid #f0f2f6; }
@@ -1018,19 +1103,19 @@ st.markdown("""
 
 st.title("🏥 智慧護理排班系統 (6.9 公平版 + 動態阿長 L 班聯動)")
 
-# --- 2. 預設名單 ---
 DEFAULT_HEME = ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁', '血腫-呂O岑', '血腫-洪O蔚']
 DEFAULT_PALL = ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉', '安寧-沈O叡', '安寧-許O禎', '安寧-吳O萍', '安寧-劉O君', '安寧-鐘O淇', '安寧-洪O安', '安寧-陳O柔', '安寧-黃O柔', '安寧-李O軒', '安寧-徐O婷']
 DEFAULT_HN = '護理長-林O穎'
 
+
 def load_staff_data():
     data = {
         "heme": DEFAULT_HEME, "pall": DEFAULT_PALL, "hn": DEFAULT_HN,
-        "heme_leaders": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳'], 
+        "heme_leaders": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳'],
         "pall_leaders": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉'],
-        "heme_n2": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁'], 
+        "heme_n2": ['血腫-蔡O樺', '血腫-吳O茹', '血腫-張O葳', '血腫-葉O菁', '血腫-蔡O蓁'],
         "pall_n2": ['安寧-龔O如', '安寧-葉O敏', '安寧-潘O菁', '安寧-張O嘉', '安寧-沈O叡', '安寧-許O禎', '安寧-吳O萍', '安寧-劉O君'],
-        "staff_settings": {} 
+        "staff_settings": {}
     }
     if os.path.exists('staff_v5.json'):
         try:
@@ -1044,20 +1129,24 @@ def load_staff_data():
                 if 'heme_n2' in saved: data['heme_n2'] = saved['heme_n2']
                 if 'pall_n2' in saved: data['pall_n2'] = saved['pall_n2']
                 if 'staff_settings' in saved: data['staff_settings'] = saved['staff_settings']
-        except: pass
+        except Exception:
+            pass
     return data
+
 
 def save_staff_data(data):
     try:
         with open('staff_v5.json', 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
-    except: pass
+    except Exception:
+        pass
+
 
 staff_data = load_staff_data()
 heme_staff = staff_data.get('heme', DEFAULT_HEME)
 pall_staff = staff_data.get('pall', DEFAULT_PALL)
 if '安寧-徐O婷' not in pall_staff and '安寧-徐O婷' not in heme_staff:
-    pall_staff = pall_staff + ['安寧-徐O婷']  # 舊存檔名單沒有新人時補回，避免匯入被略過
+    pall_staff = pall_staff + ['安寧-徐O婷']
 hn_name = staff_data.get('hn', DEFAULT_HN)
 
 heme_leaders = staff_data.get('heme_leaders', [])
@@ -1066,31 +1155,31 @@ heme_n2 = staff_data.get('heme_n2', [])
 pall_n2 = staff_data.get('pall_n2', [])
 staff_settings = staff_data.get('staff_settings', {})
 
-active_staff = heme_staff + pall_staff 
+active_staff = heme_staff + pall_staff
 all_staff = active_staff + [hn_name]
 
-SHIFTS = ['Off', 'D', 'E', 'N', '12-8', '4-8', '8-12', '1-8', 'M', '公', 'L', '支-D', '支-E', '支-N']
-def fmt_num(n): return int(n) if n == int(n) else n
-
-# --- 3. 狀態初始化 ---
-if 'daily_shifts' not in st.session_state: st.session_state.daily_shifts = {n: {} for n in all_staff}
+if 'daily_shifts' not in st.session_state:
+    st.session_state.daily_shifts = {n: {} for n in all_staff}
 _default_attr = {name: attr for _g, name, _l, _s, attr in DEFAULT_STAFF}
-if 'fixed' not in st.session_state: st.session_state.fixed = {n: _default_attr.get(n, "綜合 (D+E)") for n in all_staff}
-else: st.session_state.fixed = {n: normalize_attr(st.session_state.fixed.get(n, _default_attr.get(n, "綜合 (D+E)"))) for n in all_staff}
-if 'prev_status' not in st.session_state: st.session_state.prev_status = {n: {'shift': 'Off'} for n in all_staff}
-if 'prev_streak' not in st.session_state: st.session_state.prev_streak = {n: 0 for n in all_staff}
+if 'fixed' not in st.session_state:
+    st.session_state.fixed = {n: _default_attr.get(n, "綜合 (D+E)") for n in all_staff}
+else:
+    st.session_state.fixed = {n: normalize_attr(st.session_state.fixed.get(n, _default_attr.get(n, "綜合 (D+E)"))) for n in all_staff}
+if 'prev_status' not in st.session_state:
+    st.session_state.prev_status = {n: {'shift': 'Off'} for n in all_staff}
+if 'prev_streak' not in st.session_state:
+    st.session_state.prev_streak = {n: 0 for n in all_staff}
 
-# --- 4. 側邊欄 ---
 with st.sidebar:
     st.header("⚙️ 排班系統控制台")
     now = datetime.now()
     next_month = now.month + 1 if now.month < 12 else 1
     next_month_year = now.year if now.month < 12 else now.year + 1
-    
+
     year = st.number_input("年份", 2025, 2035, next_month_year)
-    month = st.number_input("月份", 1, 12, next_month) 
+    month = st.number_input("月份", 1, 12, next_month)
     _, num_days = calendar.monthrange(year, month)
-    
+
     with st.expander("👥 每日人力需求調整", expanded=True):
         tab_h, tab_p = st.tabs(["🩸 血腫組", "🕊️ 安寧組"])
         with tab_h:
@@ -1139,7 +1228,7 @@ with st.sidebar:
                 c4, c5 = st.columns(2)
                 p_mth_48 = c4.number_input("4-8", 0, 10, 1, key="p_mth_48")
                 p_mth_128 = c5.number_input("12-8", 0, 10, 0, key="p_mth_128")
-                
+
             st.write("【週五】 (獨立設定，不受分段影響)")
             c1, c2, c3, c4, c5 = st.columns(5)
             p_f_d = c1.number_input("D", 0, 10, 4, key="p_f_d")
@@ -1147,23 +1236,25 @@ with st.sidebar:
             p_f_n = c3.number_input("N", 0, 10, 2, key="p_f_n")
             p_f_48 = c4.number_input("4-8", 0, 10, 1, key="p_f_48")
             p_f_128 = c5.number_input("12-8", 0, 10, 0, key="p_f_128")
-            
+
             st.write("【週末 / 國定假日】")
             c1, c2, c3 = st.columns(3)
             p_we_d = c1.number_input("D ", 0, 10, 3, key="p_we_d")
             p_we_e = c2.number_input("E ", 0, 10, 2, key="p_we_e")
             p_we_n = c3.number_input("N ", 0, 10, 2, key="p_we_n")
-    
+
     with st.expander("📁 Excel 智慧匯入/匯出", expanded=False):
         st.write("**第一步：下載公版 (含目前設定)**")
         template_data = []
         date_row = {"姓名": "日期", "屬性": "", "上月最後班": "", "月底連上天數": ""}
-        for d in range(1, num_days + 1): date_row[str(d)] = f"{month}/{d}"
+        for d in range(1, num_days + 1):
+            date_row[str(d)] = f"{month}/{d}"
         template_data.append(date_row)
-        
+
         week_row = {"姓名": "星期", "屬性": "", "上月最後班": "", "月底連上天數": ""}
         weekdays_map = {0: '一', 1: '二', 2: '三', 3: '四', 4: '五', 5: '六', 6: '日'}
-        for d in range(1, num_days + 1): week_row[str(d)] = weekdays_map[calendar.weekday(year, month, d)]
+        for d in range(1, num_days + 1):
+            week_row[str(d)] = weekdays_map[calendar.weekday(year, month, d)]
         template_data.append(week_row)
 
         for n in all_staff:
@@ -1176,57 +1267,62 @@ with st.sidebar:
             for d in range(1, num_days + 1):
                 row[str(d)] = st.session_state.daily_shifts.get(n, {}).get(d, "")
             template_data.append(row)
-            
+
         df_template = pd.DataFrame(template_data)
         output_template = io.BytesIO()
         with pd.ExcelWriter(output_template, engine='xlsxwriter') as writer:
             df_template.to_excel(writer, index=False, sheet_name='預班表')
             workbook = writer.book
             worksheet = writer.sheets['預班表']
-            weekend_format = workbook.add_format({'bg_color': '#FFF2CC', 'align': 'center'}) 
+            weekend_format = workbook.add_format({'bg_color': '#FFF2CC', 'align': 'center'})
             weekday_format = workbook.add_format({'align': 'center'})
             worksheet.set_column('A:A', 14)
-            worksheet.set_column('B:B', 14) 
-            worksheet.set_column('C:D', 10) 
-            
+            worksheet.set_column('B:B', 14)
+            worksheet.set_column('C:D', 10)
             for d in range(1, num_days + 1):
                 wd = calendar.weekday(year, month, d)
-                col_idx = 3 + d 
-                if wd >= 5: worksheet.set_column(col_idx, col_idx, 6, weekend_format)
-                else: worksheet.set_column(col_idx, col_idx, 6, weekday_format)
+                col_idx = 3 + d
+                if wd >= 5:
+                    worksheet.set_column(col_idx, col_idx, 6, weekend_format)
+                else:
+                    worksheet.set_column(col_idx, col_idx, 6, weekday_format)
             worksheet.freeze_panes(2, 4)
-            
-        st.download_button("📥 下載 Excel 預班表", output_template.getvalue(), f"{year}年{month}月_打碼預班表.xlsx", type="primary", use_container_width=True)
-        
+
+        st.download_button("📥 下載 Excel 預班表", output_template.getvalue(),
+                           f"{year}年{month}月_打碼預班表.xlsx", type="primary", use_container_width=True)
+
         st.write("---")
         st.write("**第二步：上傳排好的 Excel**")
         uploaded_file = st.file_uploader("上傳 Excel 或 CSV", type=["xlsx", "csv"], label_visibility="collapsed")
         if uploaded_file is not None:
             if st.button("🚀 執行智慧匯入", use_container_width=True):
                 try:
-                    if uploaded_file.name.endswith('.csv'): df_in = pd.read_csv(uploaded_file)
-                    else: df_in = pd.read_excel(uploaded_file)
+                    if uploaded_file.name.endswith('.csv'):
+                        df_in = pd.read_csv(uploaded_file)
+                    else:
+                        df_in = pd.read_excel(uploaded_file)
                     df_in.columns = df_in.columns.astype(str).str.strip()
                     df_in = df_in.fillna("")
-                    not_found_names = [] 
+                    not_found_names = []
                     for index, row in df_in.iterrows():
                         name = str(row.get("姓名", "")).strip()
-                        if not name or "星期" in name or "日期" in name or "總計" in name or "小計" in name or "血腫" in name and "組" in name or "安寧" in name and "組" in name or "護理長" in name and "】" in name: 
-                            continue 
+                        if not name or "星期" in name or "日期" in name or "總計" in name or "小計" in name or ("血腫" in name and "組" in name) or ("安寧" in name and "組" in name) or ("護理長" in name and "】" in name):
+                            continue
                         if name not in all_staff:
                             not_found_names.append(name)
-                            continue 
-                            
+                            continue
+
                         prop_col = "屬性" if "屬性" in df_in.columns else ("班別" if "班別" in df_in.columns else ("固定班" if "固定班" in df_in.columns else None))
                         if prop_col:
                             new_fix = normalize_attr(row[prop_col])
                             st.session_state.fixed[name] = new_fix
-                            st.session_state[f"fix_{name}"] = new_fix 
+                            st.session_state[f"fix_{name}"] = new_fix
 
                         last_col = "上月" if "上月" in df_in.columns else ("上月最後班" if "上月最後班" in df_in.columns else None)
                         if last_col:
                             new_lv = normalize_cell(row[last_col])
-                            if new_lv in REST_LABELS or new_lv not in SHIFTS: new_lv = 'Off'
+                            if new_lv in REST_LABELS or new_lv not in SHIFTS:
+                                new_lv = 'Off'
                             st.session_state.prev_status[name] = {'shift': new_lv}
                             st.session_state[f"ps_{name}"] = new_lv
 
@@ -1237,64 +1333,45 @@ with st.sidebar:
                                 sv = int(float(streak_val))
                                 st.session_state.prev_streak[name] = sv
                                 st.session_state[f"streak_{name}"] = sv
-                            except:
+                            except Exception:
                                 st.session_state.prev_streak[name] = 0
                                 st.session_state[f"streak_{name}"] = 0
-                        
+
                         st.session_state.daily_shifts[name] = {}
                         for d in range(1, num_days + 1):
                             col_str = str(d)
                             date_col_str = f"{month}/{d}"
                             val = ""
-                            if col_str in df_in.columns: val = str(row[col_str]).strip().upper()
-                            elif date_col_str in df_in.columns: val = str(row[date_col_str]).strip().upper()
-                            
+                            if col_str in df_in.columns:
+                                val = str(row[col_str]).strip().upper()
+                            elif date_col_str in df_in.columns:
+                                val = str(row[date_col_str]).strip().upper()
+
                             if val:
-                                if val in ['OFF①', 'OFF1', '休①']: val = 'Off1'
-                                elif val in ['OFF②', 'OFF2', '休②']: val = 'Off2'
-                                elif val == 'ACLS': val = 'ACLS'
-                                elif val in ['上課', '課程']: val = '上課'
-                                elif val in ['OFF', '休', '0', 'O', 'OF']: val = 'Off'
-                                elif val in ['48', '4-8']: val = '4-8'
-                                elif val in ['18', '1-8']: val = '1-8'  
-                                elif val in ['128', '12-8']: val = '12-8'
-                                elif val in ['812', '8-12']: val = '8-12'
-                                elif val in ['M', '行政']: val = 'M'
-                                elif val in ['公', '公假']: val = '公'
-                                elif val in ['L', 'LEADER']: val = 'L'
-                                elif val in ['支-D', '支援白', '支D', 'ND', 'ND-D', 'NDD']: val = '支-D'
-                                elif val in ['支-E', '支援小', '支E', 'ND-E', 'NDE']: val = '支-E'
-                                elif val in ['支-N', '支援大夜', '支N', '支大夜', 'ND-N', 'NDN']: val = '支-N'
-                                elif val in ['D/E', 'DE', 'D或E']: val = 'D/E' 
-                                elif val in ['E/4-8', 'E/48']: val = 'E/4-8' 
-                                elif val in ['勿N', '不N', '非N', '-N']: val = '勿N'
-                                elif val in ['勿D', '不D', '非D', '-D']: val = '勿D'
-                                elif val in ['勿E', '不E', '非E', '-E']: val = '勿E'
-                                if val in SHIFTS or val in ['D/E', 'E/4-8', '勿N', '勿D', '勿E', 'Off1', 'Off2', 'ACLS', '上課']:
+                                val = normalize_cell(val)
+                                if val in SHIFTS or val in ('D/E', 'E/4-8', '勿N', '勿D', '勿E', 'Off1', 'Off2', 'ACLS', '上課'):
                                     st.session_state.daily_shifts[name][d] = val
-                    if not_found_names: st.error(f"🚨 警告！Excel 裡這些名字對不上：{', '.join(not_found_names)}")
-                    else: st.success("✅ 匯入成功！")
+                    if not_found_names:
+                        st.error(f"🚨 警告！Excel 裡這些名字對不上：{', '.join(not_found_names)}")
+                    else:
+                        st.success("✅ 匯入成功！")
                 except Exception as e:
                     st.error(f"檔案讀取失敗: {e}")
                 st.rerun()
 
-    # 🔥 結合體質設定的人員總表 🔥
     with st.expander("👥 人員與身分管理 (自訂作息極限)", expanded=False):
         st.write("💡 直接在表格內編輯姓名、設定組別、勾選身分，並**自訂每個人的極限連上/連休天數**！")
-        
         staff_rows = []
-        for n in heme_staff: 
+        for n in heme_staff:
             p_set = staff_settings.get(n, {})
             staff_rows.append({"組別": "🩸 血腫組", "姓名": n, "可當Leader": n in heme_leaders, "資深(N2+)": n in heme_n2, "最多連上(天)": p_set.get('max_w', 5), "最多連休(天)": p_set.get('max_o', 4)})
-        for n in pall_staff: 
+        for n in pall_staff:
             p_set = staff_settings.get(n, {})
             staff_rows.append({"組別": "🕊️ 安寧組", "姓名": n, "可當Leader": n in pall_leaders, "資深(N2+)": n in pall_n2, "最多連上(天)": p_set.get('max_w', 5), "最多連休(天)": p_set.get('max_o', 4)})
-        
         hn_set = staff_settings.get(hn_name, {})
         staff_rows.append({"組別": "👩‍⚕️ 護理長", "姓名": hn_name, "可當Leader": True, "資深(N2+)": True, "最多連上(天)": hn_set.get('max_w', 5), "最多連休(天)": hn_set.get('max_o', 4)})
-        
+
         df_staff = pd.DataFrame(staff_rows)
-        
         edited_df = st.data_editor(
             df_staff,
             column_config={
@@ -1314,10 +1391,9 @@ with st.sidebar:
             new_pall = valid_df[valid_df["組別"] == "🕊️ 安寧組"]["姓名"].astype(str).str.strip().tolist()
             new_hn_list = valid_df[valid_df["組別"] == "👩‍⚕️ 護理長"]["姓名"].astype(str).str.strip().tolist()
             new_hn = new_hn_list[0] if new_hn_list else DEFAULT_HN
-            
+
             new_h_leaders = valid_df[(valid_df["組別"] == "🩸 血腫組") & (valid_df["可當Leader"] == True)]["姓名"].astype(str).str.strip().tolist()
             new_p_leaders = valid_df[(valid_df["組別"] == "🕊️ 安寧組") & (valid_df["可當Leader"] == True)]["姓名"].astype(str).str.strip().tolist()
-            
             new_h_n2 = valid_df[(valid_df["組別"] == "🩸 血腫組") & (valid_df["資深(N2+)"] == True)]["姓名"].astype(str).str.strip().tolist()
             new_p_n2 = valid_df[(valid_df["組別"] == "🕊️ 安寧組") & (valid_df["資深(N2+)"] == True)]["姓名"].astype(str).str.strip().tolist()
 
@@ -1340,29 +1416,27 @@ with st.sidebar:
 
     st.write("---")
     st.write("⚖️ **核心排班規則設定**")
-    
-    # 🔥 自動計算應休天數模組 🔥
+
     st.markdown("**🎈 行事曆與應休天數自動計算**")
-    holiday_dates = st.multiselect("請勾選本月「國定假日」(系統會自動幫您加總至基本應休)", list(range(1, num_days+1)))
-    
+    holiday_dates = st.multiselect("請勾選本月「國定假日」(系統會自動幫您加總至基本應休)", list(range(1, num_days + 1)))
+
     num_weekends = sum(1 for d in range(1, num_days + 1) if calendar.weekday(year, month, d) >= 5)
     auto_min_off = num_weekends + len(holiday_dates)
-    
     st.info(f"💡 系統精算：本月週末 **{num_weekends}** 天 + 國定假日 **{len(holiday_dates)}** 天 = 基本應休 **{auto_min_off}** 天")
-    
+
     st.markdown("**🏖️ 休假與公平性**")
     col1, col2 = st.columns(2)
     min_off_days = col1.number_input("📉 最少休假天數", 0, 31, auto_min_off)
     max_off_days = col2.number_input("📈 最多休假天數", 0, 31, auto_min_off + 2)
     allowed_off_gap = st.slider("⚖️ 允許休假天數最大落差", 0, 10, 4)
     balance_48_weight = st.slider("⚖️ 4-8 班次均分防護 (越高越平均)", 0, 1000, 500)
-    
+
     st.markdown("**⚙️ 全域排班特殊權限**")
     allow_iso_work = st.checkbox("🌟 允許單日上班 (增加排班彈性)", value=True)
 
     st.markdown("**🛡️ 隱藏防護網已啟動 (免設定)**")
     st.info("✓ 手排鎖死：手填格不准改，只填空白\n\n✓ 平日必排L，護理長M/Off/ND不動、空白日可上L補人力\n\n✓ 資深覆蓋兩組合併 (D/E/N各至少1名N2+)\n\n✓ 只有Off接N、N不接D、連續大夜上限4\n\n✓ D/8-12、E/4-8同類別\n\n✓ 4-8僅固定E與綜合班、組內平衡\n\n✓ Off①②優先權、未實現列清單\n\n✓ 血腫安寧分開、支班僅手動指派")
-    
+
     st.write("---")
     st.write("🐣 **新人防撞班與訓練設定**")
     newbie_list = st.multiselect("選擇訓練人員 (連續訓練 + 跟資深同班 + 大夜訓練前一天Off；小夜訓練血腫可代替4-8、安寧維持2E+4-8)", active_staff)
@@ -1370,22 +1444,24 @@ with st.sidebar:
     train_days = st.number_input("訓練天數", 1, 7, 2)
     train_consecutive = st.checkbox("訓練連續天數", value=True)
 
-# --- 5. 人員卡片 ---
+
 def render_staff_card(name, year, month, is_hn=False):
     fix_status = normalize_attr(st.session_state.fixed.get(name, "綜合 (D+E)"))
     is_leader = name in heme_leaders or name in pall_leaders
     base_icon = "🌟" if is_leader else "🟢"
     icon = "👑" if is_hn else ("🐣" if "新" in fix_status else ("☀️" if "白" in fix_status else ("🌙" if "小" in fix_status else ("✨" if "大" in fix_status else base_icon))))
-    
+
     with st.expander(f"{icon} {name}  |  狀態: {fix_status}", expanded=False):
         if not is_hn:
             c1, c2, c3 = st.columns([1, 1, 2])
             with c1:
-                if f"ps_{name}" not in st.session_state: st.session_state[f"ps_{name}"] = st.session_state.prev_status.get(name, {}).get('shift', 'Off')
+                if f"ps_{name}" not in st.session_state:
+                    st.session_state[f"ps_{name}"] = st.session_state.prev_status.get(name, {}).get('shift', 'Off')
                 new_s = st.selectbox("上月最後天", ['Off', 'D', 'E', 'N', 'L', '支-D', '支-E', '支-N'], key=f"ps_{name}")
                 st.session_state.prev_status[name] = {'shift': new_s}
             with c2:
-                if f"streak_{name}" not in st.session_state: st.session_state[f"streak_{name}"] = st.session_state.prev_streak.get(name, 0)
+                if f"streak_{name}" not in st.session_state:
+                    st.session_state[f"streak_{name}"] = st.session_state.prev_streak.get(name, 0)
                 st.session_state.prev_streak[name] = st.number_input("月底連上天數", 0, 15, key=f"streak_{name}")
             with c3:
                 opts_f = ["固定白 (D)", "固定小 (E)", "固定大 (N)", "綜合 (D+E)", "新人 (純白班)", "新人訓練 (不排班)"]
@@ -1406,17 +1482,20 @@ def render_staff_card(name, year, month, is_hn=False):
                         current_val = st.session_state.daily_shifts.get(name, {}).get(day)
                         label = f"{day}\n{current_val}" if current_val else str(day)
                         btn_type = "primary" if current_val and current_val != 'L' else ("secondary" if not current_val else "primary")
-                        if day in holiday_dates: label = "🔴" + label
+                        if day in holiday_dates:
+                            label = "🔴" + label
                         st.button(label, key=f"b_{name}_{day}", type=btn_type, use_container_width=True)
 
-# --- 6. 主畫面 Tabs ---
+
 tab_heme, tab_pall, tab_run = st.tabs(["🩸 血腫組", "🕊️ 安寧組", "🚀 產生班表"])
 
 with tab_heme:
-    for name in heme_staff: render_staff_card(name, year, month)
+    for name in heme_staff:
+        render_staff_card(name, year, month)
 
 with tab_pall:
-    for name in pall_staff: render_staff_card(name, year, month)
+    for name in pall_staff:
+        render_staff_card(name, year, month)
     st.divider()
     st.subheader("👩‍⚕️ 護理長 (手動排班)")
     render_staff_card(hn_name, year, month, is_hn=True)
@@ -1443,7 +1522,7 @@ with tab_run:
                     })
                     inp.requests[n] = dict(st.session_state.daily_shifts.get(n, {}))
                     inp.ledger[n] = {'prev_48': 0, 'prev_weekend_work': 0, 'prev_l': 0}
-            # 每日人力（沿用左側控制台設定，含安寧分段）
+
             inp.demand_by_day = {}
             for d in range(1, num_days + 1):
                 wd = calendar.weekday(int(year), int(month), d)
@@ -1467,6 +1546,7 @@ with tab_run:
                 else:
                     p = {'D': p_we_d, 'E': p_we_e, 'N': p_we_n}
                 inp.demand_by_day[d] = {'血腫': h, '安寧': p}
+
             inp.training = [{'name': n, 'shift': train_shift, 'days': int(train_days),
                              'consecutive': bool(train_consecutive)} for n in newbie_list]
             result = solve(inp)
@@ -1502,7 +1582,8 @@ with tab_run:
                     rows.append(row)
                 st.markdown("### 📊 排班結果總覽 (可左右滑動)")
                 st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-                st.write("---"); st.write("### 📊 本月公平性檢查")
+                st.write("---")
+                st.write("### 📊 本月公平性檢查")
                 st.dataframe(fairness_table(inp, result['roster']), use_container_width=True, hide_index=True)
                 st.download_button("📥 下載 v6.9 Excel (班表/公平性/未實現/下月帳本)",
                                    export_workbook(inp, result),
